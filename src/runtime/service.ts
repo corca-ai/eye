@@ -129,7 +129,7 @@ export class EyeWorker extends WorkerEntrypoint<Env> implements EyeService {
           events.push({subject,receivedAt,unit:'exposure',signal:'exposure',dimension,value:a.probability??0});
       }
     }
-    if(events.length && !await this.metrics().observe({id:crypto.randomUUID(),events}))
+    if(events.length && !await this.metrics().observe({id:crypto.randomUUID(),events},true))
       console.warn('eye:projection_capacity');
   }
   observe(input: MetricBatch) {

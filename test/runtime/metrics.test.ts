@@ -23,12 +23,15 @@ it('deduplicates summaries and omits subjects and ranks from the download', asyn
 
 it('keeps snapshot cursors stable across updates, additions and repeated reads', async () => {
   const db = env.METRICS.getByName(crypto.randomUUID());
-  const events = Array.from({ length: 40 }, (_, i) => ({ ...sample, signal: 'action' + i }));
+  const events = Array.from({ length: 100 }, (_, i) => ({ ...sample, signal: 'action' + i }));
   await db.observe({ events, id: 'first' });
+  for (let batch = 1; batch <= 10; batch++)
+    await db.observe({ id: 'set' + batch, events: events.map((e) => ({ ...e, dimension: 'set' + batch })) });
   const first = await db.page(null, 0);
+  expect(first.rows.length).toBe(1024);
   const second = await db.page(first.snapshot, first.next!);
   expect(second.next).toBeNull();
-  await db.observe({ events: [...events, { ...sample, signal: 'later' }], id: 'second' });
+  await db.observe({ events: [...events.slice(1), { ...sample, signal: 'later' }], id: 'second' });
   expect(await db.page(first.snapshot, first.next!)).toEqual(second);
   expect(await db.page(first.snapshot, 0)).toEqual(first);
   const newPage = await db.page(null, 0);
@@ -116,4 +119,48 @@ it('uses receipt-hour and excludes frequency attachments from continuation lengt
   expect(page.rows).toHaveLength(25);
   expect(page.next).toBeNull();
   expect(JSON.parse(page.rows[0]!.data).hour).toBe(at);
+});
+
+it('caps discovery labels, omits discovery samples and fills acquisition once in either order', async () => {
+  const db = env.METRICS.getByName(crypto.randomUUID());
+  await db.observe({
+    id: 'refs',
+    events: Array.from({ length: 20 }, (_, i) => ({
+      ...sample,
+      subject: 'domain' + i,
+      dimension: 'domain' + i,
+      discovery: true,
+    })),
+  });
+  expect(await db.status()).toMatchObject({ features: 0, rows: 9 });
+  const origin = { ...sample, source: 'original' };
+  await db.observe({ id: 'initial', events: [sample, { ...origin, subject: 'second' }] });
+  await db.observe({ id: 'acquire', events: [origin, { ...sample, subject: 'second' }] });
+  await db.observe({ id: 'duplicate', events: [{ ...sample, source: 'later' }] });
+  const page = await db.page(null, 0);
+  expect(page.rows.filter((r) => r.table === 'features').map((r) => JSON.parse(r.data).source)).toEqual([
+    'original',
+    'original',
+  ]);
+  expect(page.rows.map((r) => JSON.parse(r.data))).toContainEqual(
+    expect.objectContaining({ dimension: 'other', count: 12 }),
+  );
+});
+
+it('rejects ambiguous source assignments and preserves an explicitly unknown first source', async () => {
+  const db = env.METRICS.getByName(crypto.randomUUID());
+  await expect(
+    Promise.resolve(
+      db.observe({ id: 'no-start', events: [{ ...sample, source: 'campaign', start: false }] }),
+    ),
+  ).rejects.toThrow();
+  await expect(
+    Promise.resolve(
+      db.observe({ id: 'reserved', events: [{ ...sample, dimension: 'other', discovery: true }] }),
+    ),
+  ).rejects.toThrow();
+  await db.observe({ id: 'initial', events: [{ ...sample, source: 'unknown' }] });
+  await db.observe({ id: 'later', events: [{ ...sample, source: 'later' }] });
+  const page = await db.page(null, 0);
+  expect(JSON.parse(page.rows.find((r) => r.table === 'features')!.data).source).toBe('unknown');
 });

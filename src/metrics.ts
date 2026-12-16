@@ -13,6 +13,10 @@ export interface Observation {
   count?: number;
   value?: number;
   dimension?: string;
+  /** First nonempty acquisition label wins, even if another signal arrived first. */
+  source?: string;
+  /** Bound untrusted dimensions. Discovery observations never enter individual samples. */
+  discovery?: boolean;
   /** Register this unit once in a new cohort. */
   start?: boolean;
 }

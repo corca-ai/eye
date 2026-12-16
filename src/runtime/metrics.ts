@@ -8,7 +8,7 @@ import { StoredObject } from './base.js';
 const HOUR = 3600000,
   DAY = 24 * HOUR,
   WEEK = DAY * 7;
-const SERIES = 60000,
+const SERIES = 204000,
   K = 512,
   LIMIT = 20000;
 type Plan = { rule: FrequencyRule; since: number };
@@ -22,6 +22,7 @@ type Counters = {
   minute: number;
   used: number;
   series: number;
+  discovery?: { hour: number; labels: string[] };
   features: number;
 };
 type Summary = {
@@ -55,6 +56,10 @@ function validate(event: Observation) {
       code.test(event.signal),
   );
   valid(typeof event.subject === 'string' && event.subject.length > 0 && event.subject.length <= 260);
+  valid(event.source === undefined || (typeof event.source === 'string' && dim.test(event.source)));
+  valid(!event.discovery || (event.dimension !== 'other' && event.source === undefined));
+  valid(event.source === undefined || event.start === true);
+  valid(event.discovery === undefined || typeof event.discovery === 'boolean');
   valid(event.dimension === undefined || (typeof event.dimension === 'string' && dim.test(event.dimension)));
   valid(event.value === undefined || (Number.isFinite(event.value) && Math.abs(event.value) <= 1e12));
   valid(
@@ -158,6 +163,7 @@ export class MetricStore extends StoredObject {
       const now = Date.now();
       this.atomic(() => {
         const c = this.counters();
+        if (c.discovery && c.discovery.hour < floor(now, HOUR)) delete c.discovery;
         for (const row of this.sql
           .exec<{ kind: Table; key: string }>('SELECT kind,key FROM records WHERE expires<=? LIMIT 512', now)
           .toArray()) {
@@ -279,7 +285,10 @@ export class MetricStore extends StoredObject {
       };
     });
   }
-  async observe(input: Omit<MetricBatch, 'events'> & { events: (Observation & { receivedAt?: number })[] }) {
+  async observe(
+    input: Omit<MetricBatch, 'events'> & { events: (Observation & { receivedAt?: number })[] },
+    projection = false,
+  ) {
     valid(
       typeof input.id === 'string' &&
         input.id.length <= 256 &&
@@ -309,7 +318,7 @@ export class MetricStore extends StoredObject {
         c.minute = minute;
         c.used = 0;
       }
-      if (c.used + input.events.length > LIMIT) {
+      if (c.used + input.events.length > (projection ? LIMIT : LIMIT - 4000)) {
         if (this.kv.get('lost') !== minute) {
           this.kv.put('lost', minute);
           c.refused += input.events.length;
@@ -330,13 +339,23 @@ export class MetricStore extends StoredObject {
       const groups = new Map<string, Observation[]>();
       let full = false;
       for (const event of input.events) {
-        const { signal, unit, count = 1, value = 1, dimension = '' } = event;
+        const { signal, unit, count = 1, value = 1 } = event;
+        let dimension = event.dimension ?? '';
         const at = event.receivedAt ?? now;
         valid(Number.isSafeInteger(at) && at <= now + 60000 && at > now - 60 * DAY);
         const rank = ranks.get(unit + ':' + event.subject)!;
-        const group = groups.get(rank) ?? [];
-        group.push(event);
-        groups.set(rank, group);
+        if (event.discovery) {
+          const hour = floor(now, HOUR);
+          if (c.discovery?.hour !== hour) c.discovery = { hour, labels: [] };
+          if (!c.discovery.labels.includes(dimension)) {
+            if (c.discovery.labels.length < 8) c.discovery.labels.push(dimension);
+            else dimension = 'other';
+          }
+        } else {
+          const group = groups.get(rank) ?? [];
+          group.push(event);
+          groups.set(rank, group);
+        }
         for (const { rule } of plans) {
           if (rule.signal !== signal || rule.unit !== unit) continue;
           const offset = rule.offsetMinutes * 60000;
@@ -359,7 +378,7 @@ export class MetricStore extends StoredObject {
         let row = pending.get(key);
         if (!row) {
           const old = this.get('series', key);
-          if (!old && c.series >= SERIES) {
+          if (!old && c.series >= (projection ? SERIES : SERIES - 60000)) {
             c.refused++;
             full = true;
             continue;
@@ -412,7 +431,7 @@ export class MetricStore extends StoredObject {
           cohort.size++;
           c.features++;
         }
-        row = { unit: e.unit, week, source: e.dimension ?? '', counts: {}, truncated: false };
+        row = { unit: e.unit, week, source: '', counts: {}, truncated: false };
         if (cohort.n > K) {
           const largest = this.sql
             .exec<{ key: string }>(
@@ -429,6 +448,7 @@ export class MetricStore extends StoredObject {
     }
     if (!row) return;
     for (const e of items) {
+      if (!row.source && e.source) row.source = e.source;
       const field = Math.floor((now - row.week) / WEEK) + ':' + e.signal;
       if (Object.hasOwn(row.counts, field) || Object.keys(row.counts).length < 64) {
         const n = (row.counts[field] ?? 0) + (e.count ?? 1);
@@ -478,18 +498,28 @@ export class MetricStore extends StoredObject {
         'unavailable',
         'Expired snapshot',
       );
-      const records = this.sql
-        .exec<{ id: number; kind: string; data: string }>(
-          `
+      const pageRows = this.sql.exec<{ id: number; kind: string; data: string }>(
+        `
         SELECT r.id,r.kind,r.data FROM records r WHERE r.id>? AND r.id<=?
         AND NOT EXISTS (SELECT 1 FROM before_image b WHERE b.id=r.id)
         UNION ALL SELECT id,kind,data FROM before_image WHERE id>?
-        ORDER BY id LIMIT 25`,
-          cursor,
-          snap.boundary,
-          cursor,
-        )
-        .toArray();
+        ORDER BY id LIMIT 1025`,
+        cursor,
+        snap.boundary,
+        cursor,
+      );
+      const records: { id: number; kind: string; data: string }[] = [];
+      let next: number | null = null;
+      let bytes = 0;
+      for (const record of pageRows) {
+        // Stored fields are restricted to ASCII. Charge twice the data length for JSON escaping.
+        bytes += record.data.length * 2 + 64;
+        if (records.length === 1024 || (records.length && bytes > 1024 * 1024)) {
+          next = records.at(-1)!.id;
+          break;
+        }
+        records.push(record);
+      }
       const rows = records.map(({ kind, data }) => {
         if (kind === 'cohorts') {
           const { max, n, size, unit, week } = JSON.parse(data);
@@ -510,7 +540,7 @@ export class MetricStore extends StoredObject {
         snapshot: snap.id,
         at: snap.at,
         rows,
-        next: records.length < 25 ? null : records[24]!.id,
+        next,
       };
     });
   }
