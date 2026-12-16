@@ -44,3 +44,19 @@ API 설명은 TypeScript 소스의 JSDoc에 작성하고 `npm run build && npm r
 
 페이지·부분 요소·클라이언트 함수·API를 지연 없이 선택하고 default arm도 실제 참여로 기록하려면
 [빠른 실험 적용](docs/LOW-LATENCY.md)을 따른다. 기존 fallback 호출은 계속 미참여다.
+
+## Behaviour metrics and offline analysis
+
+Deploy the matching template (including the METRICS SQLite binding) before connecting a host.
+The private Worker implements the `MetricsService` contract from `@eye/workers/metrics`.
+Keep this binding behind staff authorization. Never accept the RPC input directly from a browser.
+
+- `createMetricBuffer(send)` combines allowlisted counter increments for up to 30 seconds or 32 keys. Flush on hide and stop at identity changes. The host checks consent and supplies unit, subject and dimensions. Never pass content or identifying strings as dimensions.
+- `observe({id,events})` takes at most 100 observations. A retry must reuse the batch ID within two minutes. The subject is hashed with an installation-specific salt. The server clock defines UTC receipt hours. The optional amount is per occurrence, and histogram bins use floor(log2(1+abs(amount))), capped at 15. Delivery is best effort. The separate MAB queue projects accepted compatible goals and exposures only. Its admission budget is 10,000 events and 10 MB/minute, with 20% reserved for packets without exposures. A full budget rejects collection without changing selection probabilities.
+- The series cap is 60,000 hourly cells (60 days), with 20,000 admitted observations per minute. `metricStatus()` reports retained series, admitted event items and series-cap exclusions. Rate rejections are counted once per overloaded minute (a lower bound). Pre-ingestion losses and duplicates are excluded. Callers must handle a false admission result.
+- Set `start` for eligibility. A bottom-512 sample per unit and epoch week records binned weeks of activity, at most 64 counters per sampled unit and 20,000 active rows total. The first eligible interval is partial. New eligible units are not sampled when the global cap is reached. The observed population estimate applies only to admitted candidates. Treat the result as exploratory. Feature records expire eight weeks from the cohort boundary. Do not use stable high-cardinality identifiers for dimensions.
+- `configureFrequency` replaces up to 16 calendar-day rules. Changes reset the affected day samples. `frequencyReport` supplies the observed distinct count or bottom-k estimate, sample size and warmup. Fixed UTC offsets only. Configure before collecting. Missing input is not corrected by the estimator.
+- `measure` imports up to 24 completed UTC hour measurements per request. Retries are idempotent, newer revisions replace the full hour. List levels explicitly. The latest level and summed flows form each UTC day. Missing cells remain missing. Hours expire together at the UTC day boundary after 60 days, daily summaries after 1,096 days. Only enable these periods under the host's retention policy.
+- Call `metricExport(null,0)` then use the returned snapshot and next cursor until null. One 10-minute snapshot per installation. Restart after expiry, replacement, retention cleanup or 4,096 changed rows. `reportPage(0,0)` separately pages live experiment aggregates with its own continuation and no cross-store atomicity. Identifying runtime receipts, raw subjects, salts and queue contents are excluded. Restrict access to the resulting files.
+
+Run `eye export snapshot.ndjson --out ./analysis` with uv installed. Alternatively specify the trusted HTTPS staff endpoint and set EYE_COOKIE in the process environment. Supply one ExportPage per line. Use a new destination. The CLI writes compressed Parquet tables and a schema and SHA-256 manifest, computes weighted sums, counts and means at 1/7/28-day half-lives locally, and refuses incomplete streams.

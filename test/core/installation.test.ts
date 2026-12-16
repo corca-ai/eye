@@ -16,7 +16,7 @@ describe('installation artifacts', () => {
       const initial = JSON.parse(await readFile(join(target, 'wrangler.jsonc'), 'utf8'));
       expect(initial.name).toBe('my-eye'); expect(initial.queues.consumers[0].dead_letter_queue).toBe('my-eye-events-failed');
       expect(initial.vars.EYE_INSTALLATION_ID).toMatch(/^[a-f0-9-]{36}$/);
-      expect(initial.durable_objects.bindings).toEqual([{ name: 'SITES', class_name: 'SiteControl' }]);
+      expect(initial.durable_objects.bindings).toEqual([{ name: 'SITES', class_name: 'SiteControl' }, { name: 'METRICS', class_name: 'MetricStore' }]);
       // Fake only the external CLI boundary: no network calls or real credentials.
       const cli = join(temporary, 'node_modules/wrangler');
       await mkdir(join(cli, 'bin'), { recursive: true });

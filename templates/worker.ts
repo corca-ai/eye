@@ -1,1 +1,1 @@
-export { default, SiteControl } from '@eye/workers/worker';
+export { default, SiteControl, MetricStore } from '@eye/workers/worker';

@@ -32,6 +32,10 @@
     "./browser": {
       "types": "./dist/browser.d.ts",
       "import": "./dist/browser.js"
+    },
+    "./metrics": {
+      "types": "./dist/metrics.d.ts",
+      "import": "./dist/metrics.js"
     }
   },
   "files": [
@@ -47,7 +51,8 @@
     "maintenance/retention.py",
     "maintenance/pyproject.toml",
     "maintenance/uv.lock",
-    "maintenance/README.md"
+    "maintenance/README.md",
+    "scripts/export.py"
   ],
   "engines": {
     "node": ">=22"

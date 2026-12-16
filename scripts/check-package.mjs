@@ -62,10 +62,10 @@ void text; void deferred; client.dispose();
   await exec(process.execPath, [join(library, 'scripts/eye.mjs'), 'init', installation, '--account-id', 'a'.repeat(32)]);
   const installedConfig = JSON.parse(await readFile(join(installation, 'wrangler.jsonc'), 'utf8'));
   assert.deepEqual(installedConfig.durable_objects.bindings, [
-    { name: 'SITES', class_name: 'SiteControl' },
+    { name: 'SITES', class_name: 'SiteControl' }, { name: 'METRICS', class_name: 'MetricStore' },
   ]);
   assert.deepEqual(installedConfig.exports, {
-    SiteControl: { type: 'durable-object', storage: 'sqlite' },
+    MetricStore: { type: 'durable-object', storage: 'sqlite' }, SiteControl: { type: 'durable-object', storage: 'sqlite' },
   });
   assert.match(installedConfig.vars.EYE_INSTALLATION_ID, /^[a-f0-9-]{36}$/);
   const deployed = await exec(process.execPath, [join(root, 'node_modules/wrangler/bin/wrangler.js'), 'deploy', '--dry-run', '--config', join(installation, 'wrangler.jsonc')]);

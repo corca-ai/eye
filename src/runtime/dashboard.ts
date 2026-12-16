@@ -117,13 +117,16 @@ export class DashboardBatch {
     }
     row.count++; addReward(row, value);
   }
-  exposure(event: ExposureEvent): void {
+  exposure(event: ExposureEvent): boolean {
+    let fresh = false;
     const a = event.assignment, dimension = JSON.stringify([a.armId, a.generation]);
     for (const [kind, key, at] of [['exposure', event.eventId, event.occurredAt], ['assignment', a.assignmentId, a.assignedAt]] as const) {
       if (at < this.coverage) continue;
       const inserted = this.sql.exec('INSERT OR IGNORE INTO dashboard_seen VALUES (?,?,?) RETURNING event_id', kind, key, at).toArray();
       if (inserted.length) this.add(kind, a.experimentId, at, dimension, 0);
+      if (kind === 'exposure') fresh = inserted.length > 0;
     }
+    return fresh;
   }
   reward(goal: GoalEvent, a: Pick<Assignment, 'experimentId' | 'armId' | 'generation'>, value: number): void {
     this.add('reward', a.experimentId, goal.occurredAt, JSON.stringify([a.armId, a.generation, goal.goalId]), value);

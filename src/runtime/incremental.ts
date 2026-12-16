@@ -21,7 +21,7 @@ type SampleState = { row: RewardRow; detail: SampleDetail | null; inserted: bool
 type FullSampleState = SampleState & { detail: SampleDetail };
 type OwnerState = { values: Map<string, Last>; loaded: Set<string>; all: boolean; dirty: Set<string> };
 export interface LearningDiagnostics { staleExposures: number; staleIdentities: number; futureExposures: number; closedGoals: number }
-export interface LearningReceipt { accepted: boolean[]; diagnostics: LearningDiagnostics }
+export interface LearningReceipt { fresh: boolean[]; accepted: boolean[]; diagnostics: LearningDiagnostics }
 const ownerKey = (kind: 'cid' | 'uid', key: string) => JSON.stringify([kind, key]);
 const decode = <T>(value: string): T => JSON.parse(value) as T;
 const CLOSE_LIMIT = 500;
@@ -212,7 +212,7 @@ export class IncrementalLearning {
   }
   accept(events: readonly EyeEvent[], now: number, goalActive: (goal: GoalEvent) => boolean = () => true, receivedAt?: readonly number[], exposureValid: (event: ExposureEvent) => boolean = () => true): LearningReceipt {
     const diagnostics: LearningDiagnostics = { staleExposures: 0, staleIdentities: 0, futureExposures: 0, closedGoals: 0 };
-    const accepted = events.map(() => true);
+    const accepted = events.map(() => true), fresh = events.map(() => false);
     const batch = new LearningBatch(this.sql), summaries = this.summaries.batch(now), dashboard = this.dashboard.batch(now);
     let hourly: ReturnType<HourlyGoals['batch']> | undefined;
     for (const { event, index } of events.map((event, index) => ({ event, index })).sort((a, b) => compareEvents(a.event, b.event))) {
@@ -224,12 +224,12 @@ export class IncrementalLearning {
           accepted[index] = this.sql.exec<{ accepted: number }>('SELECT accepted FROM learning_seen WHERE event_id = ?', event.eventId).toArray()[0]!.accepted === 1;
           continue;
         }
-        accepted[index] = status;
+        fresh[index] = accepted[index] = status;
         if (status) { this.goal(batch, event, now, diagnostics, dashboard); summaries.goal(event); (hourly ??= this.hourlyGoals.batch(now)).add(event, receivedAt?.[index] ?? now); }
       } else if (event.kind === 'identify' || event.kind === 'logout' || event.kind === 'anonymous') this.identity(batch, event, diagnostics);
       else if (event.kind === 'exposure') {
         accepted[index] = exposureValid(event) && this.exposure(batch, event, now, diagnostics);
-        if (accepted[index]) dashboard.exposure(event);
+        if (accepted[index]) fresh[index] = dashboard.exposure(event);
       }
     }
     batch.flush(); summaries.flush(); hourly?.flush(); dashboard.flush(); this.dashboard.progress(now, diagnostics);
@@ -241,7 +241,7 @@ export class IncrementalLearning {
       const at = Math.floor(first / 3_600_000) * 3_600_000 + RETENTION_MS + 1;
       this.sql.exec('UPDATE learning_retention SET at=? WHERE id=1 AND (at IS NULL OR at>?)', at, at);
     }
-    return { accepted, diagnostics };
+    return { accepted, diagnostics, fresh };
   }
   private identity(batch: LearningBatch, event: IdentityEvent, diagnostics: LearningDiagnostics): void {
     const { cid } = event.subject, current = batch.identity(cid);
