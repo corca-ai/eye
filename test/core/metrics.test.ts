@@ -24,3 +24,26 @@ it('takes the latest level, sums flows and distinguishes zero from absent', () =
     ]).get(0),
   ).toEqual({ level: 4, flow: 3, empty: 0 });
 });
+
+it('drains a visibility flush requested during a pending display without another timer', async () => {
+  const sent: Record<string, number>[] = [];
+  let release!: () => void;
+  const pending = new Promise<void>((done) => {
+    release = done;
+  });
+  const buffer = createMetricBuffer(async (counts) => {
+    sent.push(counts);
+    await pending;
+  });
+  buffer.add('display');
+  const first = buffer.flush();
+  await Promise.resolve();
+  buffer.add('edit');
+  const second = buffer.flush();
+  expect(second).toBe(first);
+  expect(sent).toEqual([{ display: 1 }]);
+  release();
+  await second;
+  buffer.stop();
+  expect(sent).toEqual([{ display: 1 }, { edit: 1 }]);
+});

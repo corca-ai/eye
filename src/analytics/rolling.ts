@@ -30,14 +30,22 @@ export function validateRules(rules: FrequencyRule[]) {
 export type DaySample = { ranks: string[]; overflow: boolean };
 export function sampleDay(sample: DaySample, key: string) {
   const keys = sample.ranks;
-  if (keys.includes(key)) return;
+  let low = 0,
+    high = keys.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (keys[mid]! < key) low = mid + 1;
+    else high = mid;
+  }
+  if (keys[low] === key) return false;
   if (keys.length === SIZE) {
+    const firstOverflow = !sample.overflow;
     sample.overflow = true;
-    if (key >= keys[SIZE - 1]!) return;
+    if (low === SIZE) return firstOverflow;
     keys.pop();
   }
-  keys.push(key);
-  keys.sort();
+  keys.splice(low, 0, key);
+  return true;
 }
 /** With the same ordering on every day, every member of the union bottom k
  * is retained on every day it occurred. Count once per day, not per event. */

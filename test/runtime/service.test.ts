@@ -300,3 +300,23 @@ it('learns from a goal after sign-in without exporting person-level data', async
     } finally { clock.mockRestore(); }
   } finally { await waitOnExecutionContext(ctx); }
 });
+
+it('preserves identity and goal order in a mixed packet under exposure saturation', async () => {
+  const siteId = crypto.randomUUID(), ctx = createExecutionContext();
+  const service = new EyeWorker(ctx, { ...env, EYE_INSTALLATION_ID: siteId });
+  const { settings } = await service.createExperiment({ experimentId: 'exp', arms: ['a'], settings: { minHoldMs: 0 } });
+  const at = Date.now(), subject = { cid: 'c', uid: 'u' };
+  const enqueue = vi.spyOn(env.EVENTS, 'sendBatch').mockResolvedValue({ metadata: { metrics: { backlogCount: 0, backlogBytes: 0 } } });
+  try {
+    const site = env.SITES.getByName(siteId);
+    expect(await site.reserveLearning(8000,100,true)).toBe(true);
+    await expect(service.ingest([
+      {receivedAt:at,event:{kind:'identify',eventId:'identity',occurredAt:at,subject}},
+      {receivedAt:at,event:{kind:'exposure',eventId:'display',occurredAt:at,subject,
+        assignment:{assignmentId:'assignment',experimentId:'exp',armId:'a',generation:1,policyRevision:1,assignedAt:at,probability:1,settings},
+        sample:{sampleId:'sample',startAt:at},attributionWindowMs:1000}},
+      {receivedAt:at,event:{kind:'goal',eventId:'reward',occurredAt:at,subject,goalId:'purchase',value:1}},
+    ])).rejects.toThrow('Learning capacity reached');
+    expect(enqueue.mock.calls[0]![0]).toMatchObject([{body:{events:[{event:{kind:'identify'}},{event:{kind:'goal'}}]}}]);
+  } finally { enqueue.mockRestore(); await waitOnExecutionContext(ctx); }
+});

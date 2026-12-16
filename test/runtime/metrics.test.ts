@@ -1,3 +1,4 @@
+import { runInDurableObject } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
 import { expect, it } from 'vitest';
 
@@ -163,4 +164,82 @@ it('rejects ambiguous source assignments and preserves an explicitly unknown fir
   await db.observe({ id: 'later', events: [{ ...sample, source: 'later' }] });
   const page = await db.page(null, 0);
   expect(JSON.parse(page.rows.find((r) => r.table === 'features')!.data).source).toBe('unknown');
+});
+
+it('preserves an aggregate download across alarm expiry and removes expired rows from subsequent snapshots', async () => {
+  const db = env.METRICS.getByName(crypto.randomUUID());
+  await db.observe({ id: 'before', events: [sample] });
+  const page = await db.page(null, 0);
+  await runInDurableObject(db, async (actor, state) => {
+    state.storage.sql.exec("UPDATE records SET expires=1 WHERE kind='series'");
+    await actor.alarm();
+  });
+  expect(await db.page(page.snapshot, 0)).toEqual(page);
+  expect((await db.page(null, 0)).rows.some((row) => row.table === 'series')).toBe(false);
+});
+
+it('does not modify frequency samples on repeat and excludes discovery subjects', async () => {
+  const db = env.METRICS.getByName(crypto.randomUUID());
+  await db.configureFrequency([
+    { id: 'days', signal: 'visit', unit: 'visitor', windowDays: 7, minimumDays: 1, offsetMinutes: 0 },
+  ]);
+  await db.observe({ id: 'first', events: [sample] });
+  await runInDurableObject(db, (_actor, state) => {
+    state.storage.sql.exec(
+      "CREATE TRIGGER unchanged BEFORE INSERT ON samples BEGIN SELECT RAISE(ABORT, 'redundant write'); END",
+    );
+  });
+  await db.observe({
+    id: 'again',
+    events: [sample, { ...sample, subject: 'external', discovery: true, dimension: 'domain' }],
+  });
+  expect(await db.frequencyReport()).toMatchObject([{ population: 1 }]);
+});
+
+it('keeps rejected series out of samples while existing series can still advance', async () => {
+  const db = env.METRICS.getByName(crypto.randomUUID());
+  const rule = {
+    unit: 'visitor',
+    signal: 'blocked',
+    id: 'days',
+    windowDays: 7,
+    minimumDays: 1,
+    offsetMinutes: 0,
+  };
+  await db.configureFrequency([rule]);
+  await db.observe({ id: 'before', events: [sample] });
+  await runInDurableObject(db, (_actor, state) => {
+    const kv = state.storage.kv;
+    kv.put('state', { ...kv.get<object>('state'), series: 144000 });
+  });
+  expect(
+    await db.observe({ id: 'full', events: [sample, { ...sample, subject: 'other', signal: 'blocked' }] }),
+  ).toBe(false);
+  expect(await db.status()).toMatchObject({ accepted: 2, refused: 1, features: 1 });
+  expect(await db.frequencyReport()).toMatchObject([{ population: 0, complete: false }]);
+  expect(
+    await db.observe({ id: 'trusted', events: [{ ...sample, subject: 'other', signal: 'blocked' }] }, true),
+  ).toBe(true);
+  await db.configureFrequency([
+    { offsetMinutes: 0, minimumDays: 1, windowDays: 7, id: 'days', signal: 'blocked', unit: 'visitor' },
+  ]);
+  expect(await db.frequencyReport()).toMatchObject([{ population: 1 }]);
+});
+
+it('clears old images and snapshot metadata even after the last record expires', async () => {
+  const db = env.METRICS.getByName(crypto.randomUUID());
+  await db.observe({ id: 'before', events: [{ ...sample, start: false }] });
+  const page = await db.page(null, 0);
+  await runInDurableObject(db, async (actor, state) => {
+    const { sql, kv } = state.storage;
+    sql.exec('UPDATE records SET expires=1');
+    sql.exec('DELETE FROM receipts');
+    await actor.alarm();
+    expect(sql.exec('SELECT count(*) AS n FROM before_image').one().n).toBe(1);
+    expect(await state.storage.getAlarm()).toBe(page.at + 600000);
+    kv.put('snapshot', { ...kv.get<object>('snapshot'), expires: 1 });
+    await actor.alarm();
+    expect(sql.exec('SELECT count(*) AS n FROM before_image').one().n).toBe(0);
+    expect(kv.get('snapshotReport')).toBeUndefined();
+  });
 });

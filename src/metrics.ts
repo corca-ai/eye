@@ -80,24 +80,37 @@ export function createMetricBuffer(
 ) {
   let counts = new Map<string, number>();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let sending = false;
+  let sending: Promise<void> | undefined;
+  let flushPending = false;
   let stopped = false;
   function schedule() {
     if (timer === undefined && !stopped) timer = setTimeout(() => void flush(), delay);
   }
-  async function flush() {
+  function flush(): Promise<void> {
     clearTimeout(timer);
     timer = undefined;
-    if (sending || !counts.size || stopped) return;
-    const packet = counts;
-    counts = new Map();
-    sending = true;
+    if (counts.size && !stopped) flushPending = true;
+    if (sending) return sending;
+    if (!flushPending) return Promise.resolve();
+    sending = Promise.resolve().then(drain);
+    return sending;
+  }
+  async function drain() {
     try {
-      await send(Object.fromEntries(packet), crypto.randomUUID());
-    } catch {
-      /* Best effort. Never retry into another authentication context. */
+      while (flushPending && !stopped) {
+        flushPending = false;
+        clearTimeout(timer);
+        timer = undefined;
+        const packet = counts;
+        counts = new Map();
+        try {
+          await send(Object.fromEntries(packet), crypto.randomUUID());
+        } catch {
+          /* Never retry into another identity. */
+        }
+      }
     } finally {
-      sending = false;
+      sending = undefined;
       if (counts.size) schedule();
     }
   }
@@ -107,7 +120,7 @@ export function createMetricBuffer(
         return;
       if (!counts.has(signal) && counts.size >= 32) return;
       counts.set(signal, Math.min(65535, (counts.get(signal) ?? 0) + amount));
-      if (counts.size >= 32 && !sending) void flush();
+      if (counts.size >= 32) void flush();
       else schedule();
     },
     flush,

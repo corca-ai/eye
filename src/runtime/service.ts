@@ -36,8 +36,14 @@ export class EyeWorker extends WorkerEntrypoint<Env> implements EyeService {
     const batches = packIngestion(envelopes, learningEnvelope);
     if (batches.length > 0) {
       const bytes = batches.reduce((sum,body)=>sum+new TextEncoder().encode(JSON.stringify(body)).byteLength,0);
-      invariant(await this.admit(envelopes.length,bytes,envelopes.some(e=>e.event.kind==='exposure')),
-        'unavailable','Learning capacity reached');
+      const exposure=envelopes.some(e=>e.event.kind==='exposure');
+      if (!await this.admit(envelopes.length,bytes,exposure)) {
+        // Keep the ordinary one-packet path. Under exposure pressure, preserve
+        // the original order of transitions and rewards in the protected lane.
+        const protectedRows=envelopes.filter(e=>e.event.kind!=='exposure');
+        if(exposure && protectedRows.length) await this.ingest(protectedRows);
+        invariant(false,'unavailable','Learning capacity reached');
+      }
       await this.env.EVENTS.sendBatch(batches.map(body => ({ body, contentType: 'json' })));
     }
   }
@@ -121,12 +127,18 @@ export class EyeWorker extends WorkerEntrypoint<Env> implements EyeService {
     const events: (Observation & {receivedAt:number})[] = [];
     for (const { event,receivedAt } of rows) {
       const subject=event.subject.uid ? 'uid:'+event.subject.uid : 'cid:'+event.subject.cid;
-      if (event.kind==='goal' && /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(event.goalId) && Math.abs(event.value)<=1e12) events.push({subject,receivedAt,unit:'subject',signal:event.goalId,value:event.value,start:true});
+      if (event.kind==='goal' && /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(event.goalId) && Math.abs(event.value)<=1e12) events.push({subject,receivedAt,unit:'subject',signal:event.goalId,value:event.value});
       if (event.kind==='exposure') {
         const a=event.assignment;
-        const dimension=[a.experimentId,a.generation,a.armId,a.allocation??'policy',a.policyRevision??'none'].join(':');
-        if (/^[a-zA-Z0-9_.:-]{1,128}$/.test(dimension))
-          events.push({subject,receivedAt,unit:'exposure',signal:'exposure',dimension,value:a.probability??0});
+        const escape=(id:string)=>id.replaceAll('%','%25').replaceAll(':','%3A');
+        const revision=a.allocation==='default'?a.authorityRevision:a.policyRevision;
+        const dimension=[escape(a.experimentId),a.generation,escape(a.armId),a.allocation??'policy',revision].join(':');
+        if (!/^[a-zA-Z0-9_.:%-]{1,128}$/.test(dimension)) {
+          console.warn('eye:unsupported_assignment_dimension');
+          continue;
+        }
+        const metric=a.allocation==='default'?{signal:'default_count',value:1}:{signal:'exposure',value:a.probability};
+        events.push({subject,receivedAt,unit:'exposure',dimension,...metric});
       }
     }
     if(events.length && !await this.metrics().observe({id:crypto.randomUUID(),events},true))

@@ -11,6 +11,22 @@ import urllib.request
 import duckdb
 
 
+# Keep opaque identifiers and sparse maps stable across different snapshots.
+COLUMNS = {
+    "series": dict(hour="BIGINT", unit="VARCHAR", signal="VARCHAR", dimension="VARCHAR",
+                   count="BIGINT", total="DOUBLE", bins="BIGINT[]"),
+    "features": dict(unit="VARCHAR", week="BIGINT", source="VARCHAR",
+                     counts="MAP(VARCHAR, BIGINT)", truncated="BOOLEAN"),
+    "hourly": dict(hour="BIGINT", revision="BIGINT", levels="VARCHAR[]",
+                   values="MAP(VARCHAR, DOUBLE)"),
+    "daily": dict(day="BIGINT", hours="BIGINT", values="MAP(VARCHAR, DOUBLE)"),
+    "cohorts": dict(unit="VARCHAR", week="BIGINT", size="BIGINT", estimated="DOUBLE",
+                    overflow="BOOLEAN", inclusion="DOUBLE"),
+    "frequency": dict(id="VARCHAR", exact="BOOLEAN", population="DOUBLE", qualifying="BIGINT",
+                      sampleSize="BIGINT", estimate="DOUBLE", complete="BOOLEAN"),
+}
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args):
         raise ValueError("Refusing redirects on a credentialed export")
@@ -44,23 +60,34 @@ def convert(source, target):
         snap = None
         tables = {}
         cursor = 0
+        at = None
         for page in pages(source):
-            if (page["version"] != 1 or cursor is None or
-                    page.get("cursor", 0) != cursor or
+            if (not isinstance(page.get("snapshot"), str) or not page["snapshot"] or
+                    type(page.get("at")) is not int or (at is not None and page["at"] != at) or
+                    page["version"] != 1 or cursor is None or
+                    type(page.get("cursor")) is not int or page["cursor"] != cursor or
                     (snap is not None and snap != page["snapshot"])):
                 raise ValueError("Inconsistent snapshot")
             snap = page["snapshot"]
-            if page["next"] is not None and page["next"] <= cursor:
+            at = page["at"]
+            if page["next"] is not None and (type(page["next"]) is not int or page["next"] <= cursor):
                 raise ValueError("Invalid continuation")
             cursor = page["next"]
+            chunks = {}
             for row in page["rows"]:
                 name = row["table"]
-                if not re.fullmatch("[a-z][a-z0-9_]{0,63}", name):
+                if name == "smoothing" or not re.fullmatch("[a-z][a-z0-9_]{0,63}", name):
                     raise ValueError("Invalid table name")
                 data = json.loads(row["data"])
-                with (folder / (name + ".jsonl")).open("a", encoding="utf8") as handle:
-                    print(json.dumps(data, allow_nan=False), file=handle)
+                if not isinstance(data, dict):
+                    raise ValueError("Expected a record")
+                if name in COLUMNS and data.keys() - COLUMNS[name].keys():
+                    raise ValueError("Unsupported columns in " + name)
+                chunks.setdefault(name, []).append(json.dumps(data, allow_nan=False) + "\n")
                 tables[name] = tables.get(name, 0) + 1
+            for name, lines in chunks.items():
+                with (folder / (name + ".jsonl")).open("a", encoding="utf8") as handle:
+                    handle.writelines(lines)
         if not snap or cursor is not None:
             raise ValueError("Truncated snapshot")
         manifest = {"version": 1, "snapshot": snap, "tables": {}}
@@ -68,7 +95,8 @@ def convert(source, target):
             for name, count in tables.items():
                 raw = folder / (name + ".jsonl")
                 path = raw.with_suffix(".parquet")
-                table = db.read_json(str(raw), format="newline_delimited", sample_size=-1)
+                options = {"columns": COLUMNS[name]} if name in COLUMNS else {"sample_size": -1}
+                table = db.read_json(str(raw), format="newline_delimited", **options)
                 table.write_parquet(str(path), compression="zstd")
                 if db.read_parquet(str(path)).count("*").fetchone()[0] != count:
                     raise ValueError("Row count mismatch")
@@ -87,14 +115,14 @@ def convert(source, target):
                     FROM (SELECT *, pow(2, (hour - ?)/(86400000.0 * half_life_days)) AS weight
                           FROM series CROSS JOIN (VALUES (1),(7),(28)) AS h(half_life_days))
                     GROUP BY ALL
-                """, params=[page["at"]])
+                """, params=[at])
                 path = folder / "smoothing.parquet"
                 result.write_parquet(str(path), compression="zstd")
                 with path.open("rb") as handle:
-                    manifest["tables"]["smoothing"] = {"rows": result.count("*").fetchone()[0],
+                    manifest["tables"]["smoothing"] = {"rows": db.read_parquet(str(path)).count("*").fetchone()[0],
                         "sha256": hashlib.file_digest(handle, "sha256").hexdigest(),
                         "schema": dict(zip(result.columns, map(str, result.types)))}
-        manifest["at"] = page["at"]
+        manifest["at"] = at
         (folder / "manifest.json").write_text(json.dumps(manifest, indent=2))
         folder.rename(target)
 
