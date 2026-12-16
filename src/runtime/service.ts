@@ -1,3 +1,4 @@
+import type { Measurement, MetricBatch, Observation } from '../metrics.js';
 import type { ArmInput } from '../core/types.js';
 import type { SummariesAPI } from '../analytics/summaries.js';
 import { compareEvents } from '../core/attribution.js';
@@ -10,6 +11,10 @@ import { parseCreateExperiment, parseEnvelope, validateEventAge } from '../core/
 import { id } from '../core/validation.js';
 import type { ArmStatus, CreateExperiment, EventEnvelope, Experiment, ExperimentSettings, GoalStatus } from '../core/types.js';
 import type { EyeService, PublishedPolicy, PolicySnapshot } from '../transport.js';
+
+// Only an already-debited numeric allowance survives between invocations. No I/O
+// handles or request data are shared. Isolate loss can waste credits, never mint them.
+const credits = new Map<string, { minute: number; events: number; bytes: number }>();
 
 export class EyeWorker extends WorkerEntrypoint<Env> implements EyeService {
   private get installationId(): string {
@@ -29,7 +34,34 @@ export class EyeWorker extends WorkerEntrypoint<Env> implements EyeService {
       return envelope;
     });
     const batches = packIngestion(envelopes, learningEnvelope);
-    if (batches.length > 0) await this.env.EVENTS.sendBatch(batches.map(body => ({ body, contentType: 'json' })));
+    if (batches.length > 0) {
+      const bytes = batches.reduce((sum,body)=>sum+new TextEncoder().encode(JSON.stringify(body)).byteLength,0);
+      const exposure=envelopes.some(e=>e.event.kind==='exposure');
+      if (!await this.admit(envelopes.length,bytes,exposure)) {
+        // Keep the ordinary one-packet path. Under exposure pressure, preserve
+        // the original order of transitions and rewards in the protected lane.
+        const protectedRows=envelopes.filter(e=>e.event.kind!=='exposure');
+        if(exposure && protectedRows.length) await this.ingest(protectedRows);
+        invariant(false,'unavailable','Learning capacity reached');
+      }
+      await this.env.EVENTS.sendBatch(batches.map(body => ({ body, contentType: 'json' })));
+    }
+  }
+  private async admit(events: number, bytes: number, exposure: boolean) {
+    const key = this.installationId + ':' + String(exposure);
+    const minute = Math.floor(Date.now()/60000);
+    const remaining = credits.get(key);
+    if (remaining && remaining.minute === minute && remaining.events >= events && remaining.bytes >= bytes) {
+      remaining.events -= events;
+      remaining.bytes -= bytes;
+      return true;
+    }
+    const grant = {events: Math.max(8,events), bytes: Math.max(8192,bytes)};
+    if (!await this.site().reserveLearning(grant.events, grant.bytes, exposure))
+      return this.site().reserveLearning(events,bytes,exposure);
+    if (credits.size >= 128) credits.clear();
+    credits.set(key,{minute,events:grant.events-events,bytes:grant.bytes-bytes});
+    return true;
   }
   override async queue(batch: MessageBatch<unknown>): Promise<void> {
     const work: { message: Message<unknown>; envelope: EventEnvelope }[] = [];
@@ -58,7 +90,10 @@ export class EyeWorker extends WorkerEntrypoint<Env> implements EyeService {
       for (let offset = 0; offset < work.length; offset += 100) {
         const chunk = work.slice(offset, offset + 100);
         try {
-          await (site ??= this.site()).consumeLearning(siteId, chunk.map(w => w.envelope.event), chunk.map(w => w.envelope.receivedAt));
+          const accepted = await (site ??= this.site()).consumeLearning(siteId, chunk.map(w => w.envelope.event), chunk.map(w => w.envelope.receivedAt), true);
+          // Only committed, deduplicated learning facts. Analysis cannot trigger a queue retry.
+          if (this.env.METRICS) this.ctx.waitUntil(this.project(chunk.filter((_,i)=>accepted[i]).map(w=>w.envelope))
+            .catch(()=>console.warn('eye:metric_projection_failed')));
         } catch { for (const item of chunk) retries.add(item.message); }
       }
     }
@@ -88,6 +123,38 @@ export class EyeWorker extends WorkerEntrypoint<Env> implements EyeService {
   async configureSummaries(input: Parameters<SummariesAPI['configure']>[0]) { return this.env.SITES.getByName(this.installationId).configureSummaries(this.installationId, input); }
   async summaryStatus() { return this.env.SITES.getByName(this.installationId).summaryStatus(); }
   async querySummary(input: Parameters<SummariesAPI['query']>[0]) { return this.env.SITES.getByName(this.installationId).querySummary(input); }
+  private async project(rows: EventEnvelope[]) {
+    const events: (Observation & {receivedAt:number})[] = [];
+    for (const { event,receivedAt } of rows) {
+      const subject=event.subject.uid ? 'uid:'+event.subject.uid : 'cid:'+event.subject.cid;
+      if (event.kind==='goal' && /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(event.goalId) && Math.abs(event.value)<=1e12) events.push({subject,receivedAt,unit:'subject',signal:event.goalId,value:event.value});
+      if (event.kind==='exposure') {
+        const a=event.assignment;
+        const escape=(id:string)=>id.replaceAll('%','%25').replaceAll(':','%3A');
+        const revision=a.allocation==='default'?a.authorityRevision:a.policyRevision;
+        const dimension=[escape(a.experimentId),a.generation,escape(a.armId),a.allocation??'policy',revision].join(':');
+        if (!/^[a-zA-Z0-9_.:%-]{1,128}$/.test(dimension)) {
+          console.warn('eye:unsupported_assignment_dimension');
+          continue;
+        }
+        const metric=a.allocation==='default'?{signal:'default_count',value:1}:{signal:'exposure',value:a.probability};
+        events.push({subject,receivedAt,unit:'exposure',dimension,...metric});
+      }
+    }
+    if(events.length && !await this.metrics().observe({id:crypto.randomUUID(),events},true))
+      console.warn('eye:projection_capacity');
+  }
+  observe(input: MetricBatch) {
+    return this.metrics().observe({ id: input.id, events: input.events.map(e=>({...e,receivedAt:Date.now()})) });
+  }
+  measure(rows: Measurement[]) { return this.metrics().measure(rows); }
+  reportPage(index: number, after: number) { return this.site().reportPage(index, after); }
+  async configureFrequency(rules: import('../metrics.js').FrequencyRule[]) { await this.metrics().configureFrequency(rules); }
+  frequencyReport() { return this.metrics().frequencyReport(); }
+  metricStatus() { return this.metrics().status(); }
+  metricHours(from: number, to: number) { return this.metrics().hours(from, to); }
+  metricExport(id: string|null, cursor: number) { return this.metrics().page(id, cursor); }
+  private metrics() { return this.env.METRICS.getByName(this.installationId); }
   private site() { return this.env.SITES.getByName(this.installationId); }
 }
 function learningEnvelope(envelope: EventEnvelope): EventEnvelope {

@@ -1,0 +1,587 @@
+import { frequency, sampleDay, validateRules, type DaySample } from '../analytics/rolling.js';
+import type { FrequencyRule } from '../metrics.js';
+import { invariant } from '../core/errors.js';
+import type { Measurement, MetricBatch, MetricStatus, ExportPage, Observation } from '../metrics.js';
+import { dailyMeasurements } from '../metrics.js';
+import { StoredObject } from './base.js';
+
+const HOUR = 3600000,
+  DAY = 24 * HOUR,
+  WEEK = DAY * 7;
+const SERIES = 204000,
+  K = 512,
+  LIMIT = 20000;
+type Plan = { rule: FrequencyRule; since: number };
+const code = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
+const dim = /^[a-zA-Z0-9_.:%-]{1,128}$/;
+const floor = (time: number, window: number) => Math.floor(time / window) * window;
+type Counters = {
+  accepted: number;
+  refused: number;
+  updated: number | null;
+  minute: number;
+  used: number;
+  series: number;
+  discovery?: { hour: number; labels: string[] };
+  features: number;
+};
+type Summary = {
+  hour: number;
+  unit: string;
+  signal: string;
+  dimension: string;
+  count: number;
+  total: number;
+  bins: number[];
+};
+type Feature = {
+  unit: string;
+  week: number;
+  source: string;
+  counts: Record<string, number>;
+  truncated: boolean;
+};
+type Snapshot = { id: string; at: number; expires: number; changes: number; boundary: number };
+const MAX_CHANGES = 4096;
+const tables = ['hourly', 'daily', 'series', 'features', 'cohorts', 'closed'] as const;
+type Table = (typeof tables)[number];
+function valid(input: unknown): asserts input {
+  invariant(input, 'invalid_input', 'Invalid metric observation');
+}
+function validate(event: Observation) {
+  valid(
+    typeof event.unit === 'string' &&
+      code.test(event.unit) &&
+      typeof event.signal === 'string' &&
+      code.test(event.signal),
+  );
+  valid(typeof event.subject === 'string' && event.subject.length > 0 && event.subject.length <= 260);
+  valid(event.source === undefined || (typeof event.source === 'string' && dim.test(event.source)));
+  valid(!event.discovery || (event.dimension !== 'other' && event.source === undefined));
+  valid(event.source === undefined || event.start === true);
+  valid(event.discovery === undefined || typeof event.discovery === 'boolean');
+  valid(event.dimension === undefined || (typeof event.dimension === 'string' && dim.test(event.dimension)));
+  valid(event.value === undefined || (Number.isFinite(event.value) && Math.abs(event.value) <= 1e12));
+  valid(
+    event.count === undefined ||
+      (Number.isSafeInteger(event.count) && event.count > 0 && event.count <= 65535),
+  );
+}
+function measurement(row: Measurement, now: number) {
+  valid(
+    Number.isSafeInteger(row.hour) &&
+      row.hour % HOUR === 0 &&
+      row.hour >= floor(now, HOUR) - 60 * DAY &&
+      row.hour < floor(now, HOUR),
+  );
+  valid(Number.isSafeInteger(row.revision) && row.revision >= 0 && row.revision <= now + 60000);
+  valid(
+    Array.isArray(row.levels) &&
+      row.levels.length <= 256 &&
+      row.levels.every((k) => typeof k === 'string' && code.test(k)),
+  );
+  const values = Object.entries(row.values);
+  valid(
+    values.length <= 256 &&
+      values.every(
+        ([key, n]) => code.test(key) && Number.isFinite(n) && Math.abs(n) <= Number.MAX_SAFE_INTEGER,
+      ),
+  );
+  return JSON.stringify({
+    hour: row.hour,
+    revision: row.revision,
+    levels: [...new Set(row.levels)].sort(),
+    values: Object.fromEntries(values.sort(([a], [b]) => a.localeCompare(b))),
+  });
+}
+
+/** One separate SQLite instance per installation. All transactions are synchronous. */
+export class MetricStore extends StoredObject {
+  private init() {
+    if (this.kv.get('initialized')) return;
+    this.sql.exec(`
+      CREATE TABLE records (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, key TEXT, expires INTEGER, data TEXT, UNIQUE(kind,key));
+      CREATE INDEX expiry ON records(expires);
+      CREATE TABLE samples (metric TEXT, day INTEGER, data TEXT, PRIMARY KEY(metric,day));
+      CREATE TABLE receipts (key TEXT PRIMARY KEY, expires INTEGER);
+      CREATE INDEX receipt_expiry ON receipts(expires);
+      CREATE TABLE before_image (id INTEGER PRIMARY KEY, kind TEXT, data TEXT);
+    `);
+    this.kv.put('initialized', true);
+    this.kv.put('salt', crypto.randomUUID());
+  }
+  private counters(): Counters {
+    return (
+      this.kv.get<Counters>('state') ?? {
+        accepted: 0,
+        refused: 0,
+        updated: null,
+        minute: 0,
+        used: 0,
+        series: 0,
+        features: 0,
+      }
+    );
+  }
+  private get(kind: Table, key: string) {
+    return this.sql
+      .exec<{ data: string }>('SELECT data FROM records WHERE kind=? AND key=?', kind, key)
+      .toArray()[0]?.data;
+  }
+  // Only the first modification of an existing row needs an old image.
+  private clearSnapshot() {
+    this.kv.delete('snapshot');
+    this.kv.delete('snapshotReport');
+    this.sql.exec('DELETE FROM before_image');
+  }
+  private preserve(kind: Table, key: string) {
+    const snap = this.kv.get<Snapshot>('snapshot');
+    if (!snap) return;
+    if (snap.expires <= Date.now()) {
+      this.clearSnapshot();
+      return;
+    }
+    const added = this.sql.exec(
+      'INSERT OR IGNORE INTO before_image SELECT id,kind,data FROM records WHERE kind=? AND key=? AND id<=?',
+      kind,
+      key,
+      snap.boundary,
+    );
+    if (!added.rowsWritten) return;
+    if (snap.changes >= MAX_CHANGES) this.clearSnapshot();
+    else this.kv.put('snapshot', { ...snap, changes: snap.changes + 1 });
+  }
+  private set(kind: Table, key: string, expires: number, data: string) {
+    this.preserve(kind, key);
+    this.sql.exec(
+      'INSERT INTO records(kind,key,expires,data) VALUES(?,?,?,?) ON CONFLICT(kind,key) DO UPDATE SET data=excluded.data, expires=excluded.expires',
+      kind,
+      key,
+      expires,
+      data,
+    );
+  }
+  private async wake() {
+    const next = floor(Date.now(), 60000) + 60000;
+    await this.wakeAt(next);
+  }
+  override async alarm() {
+    await this.retryAlarm(async () => {
+      const now = Date.now();
+      this.atomic(() => {
+        const c = this.counters();
+        if (c.discovery && c.discovery.hour < floor(now, HOUR)) delete c.discovery;
+        for (const row of this.sql
+          .exec<{ kind: Table; key: string }>('SELECT kind,key FROM records WHERE expires<=? LIMIT 512', now)
+          .toArray()) {
+          if (row.kind === 'series') c.series--;
+          if (row.kind === 'closed') c.features--;
+          if (row.kind === 'features') {
+            const data = this.get('features', row.key)!;
+            this.set('closed', crypto.randomUUID(), (JSON.parse(data) as Feature).week + 8 * WEEK, data);
+          }
+          this.preserve(row.kind, row.key);
+          this.sql.exec('DELETE FROM records WHERE kind=? AND key=?', row.kind, row.key);
+        }
+        this.kv.put('state', c);
+        this.sql.exec('DELETE FROM samples WHERE day<?', now - 29 * DAY);
+        this.sql.exec(
+          'DELETE FROM receipts WHERE key IN (SELECT key FROM receipts WHERE expires<=? LIMIT 2000)',
+          now,
+        );
+        const snap = this.kv.get<Snapshot>('snapshot');
+        if (snap && snap.expires <= now) this.clearSnapshot();
+      });
+      const next = this.sql
+        .exec<{ at: number | null }>(
+          'SELECT min(expires) at FROM (SELECT min(expires) expires FROM records UNION ALL SELECT min(expires) FROM receipts UNION ALL SELECT min(day)+2505600000 FROM samples)',
+        )
+        .one().at;
+      const expires = this.kv.get<Snapshot>('snapshot')?.expires;
+      this.alarmStarted();
+      if (expires !== undefined && (next === null || expires <= next)) await this.wakeAt(expires);
+      else if (next == null) await this.ctx.storage.deleteAlarm();
+      else await this.wakeAt(Math.max(now + 10000, Math.min(next, now + HOUR)));
+    });
+  }
+  async measure(rows: Measurement[]) {
+    const now = Date.now();
+    valid(Array.isArray(rows) && rows.length > 0 && rows.length <= 24);
+    const changed = this.atomic(() => {
+      this.init();
+      const days = new Set<number>();
+      let changes = 0;
+      for (const row of rows) {
+        const data = measurement(row, now);
+        const old = this.get('hourly', String(row.hour));
+        if (old) {
+          const prev = JSON.parse(old) as Measurement;
+          if (prev.revision > row.revision || old === data) continue;
+          invariant(prev.revision !== row.revision, 'conflict', 'Conflicting measurement revision');
+        }
+        this.set('hourly', String(row.hour), floor(row.hour, DAY) + 61 * DAY, data);
+        days.add(floor(row.hour, DAY));
+        changes++;
+      }
+      for (const day of days) {
+        const hours = this.hours(day, day + DAY);
+        const values = dailyMeasurements(hours).get(day);
+        this.set(
+          'daily',
+          String(day),
+          day + 1096 * DAY,
+          JSON.stringify({ day, hours: hours.length, values }),
+        );
+      }
+      return changes;
+    });
+    if (changed) await this.wake();
+    return changed;
+  }
+  hours(from: number, to: number): Measurement[] {
+    this.init();
+    valid(
+      Number.isSafeInteger(from) &&
+        Number.isSafeInteger(to) &&
+        from > 1e12 &&
+        to > from &&
+        to - from <= 24 * HOUR,
+    );
+    return this.sql
+      .exec<{ data: string }>(
+        "SELECT data FROM records WHERE kind='hourly' AND key>=? AND key<? ORDER BY key",
+        String(from),
+        String(to),
+      )
+      .toArray()
+      .map((row) => JSON.parse(row.data) as Measurement);
+  }
+  configureFrequency(rules: FrequencyRule[]) {
+    validateRules(rules);
+    rules = rules.map(({ id, signal, unit, minimumDays, windowDays, offsetMinutes }) => ({
+      id,
+      signal,
+      unit,
+      minimumDays,
+      windowDays,
+      offsetMinutes,
+    }));
+    this.atomic(() => {
+      this.init();
+      const previous = this.kv.get<Plan[]>('rules') ?? [];
+      const plans = rules.map((rule) => ({ rule, since: Date.now() }));
+      for (const old of previous) {
+        const plan = plans.find((p) => p.rule.id === old.rule.id);
+        if (
+          plan &&
+          plan.rule.unit === old.rule.unit &&
+          plan.rule.signal === old.rule.signal &&
+          plan.rule.minimumDays === old.rule.minimumDays &&
+          plan.rule.windowDays === old.rule.windowDays &&
+          plan.rule.offsetMinutes === old.rule.offsetMinutes
+        )
+          plan.since = old.since;
+        else this.sql.exec('DELETE FROM samples WHERE metric=?', old.rule.id);
+      }
+      if (JSON.stringify(previous) !== JSON.stringify(plans)) this.kv.put('rules', plans);
+    });
+  }
+  frequencyReport() {
+    const now = Date.now();
+    return (this.kv.get<Plan[]>('rules') ?? []).map(({ rule, since }) => {
+      const offset = rule.offsetMinutes * 60000;
+      const today = floor(now + offset, DAY) - offset;
+      const from = today - (rule.windowDays - 1) * DAY;
+      const days = this.sql
+        .exec<{ data: string }>(
+          'SELECT data FROM samples WHERE metric=? AND day BETWEEN ? AND ?',
+          rule.id,
+          from,
+          today,
+        )
+        .toArray()
+        .map((r) => JSON.parse(r.data) as DaySample);
+      return {
+        id: rule.id,
+        ...frequency(days, rule.minimumDays),
+        complete: since <= from && (this.kv.get<number>('lost') ?? 0) < from,
+      };
+    });
+  }
+  private saturated(c: Counters, now: number, size: number, projection: boolean) {
+    const minute = floor(now, 60000);
+    if (c.minute !== minute) {
+      c.minute = minute;
+      c.used = 0;
+    }
+    if (c.used + size > (projection ? LIMIT : LIMIT - 4000)) {
+      if (this.kv.get('lost') !== minute) {
+        this.kv.put('lost', minute);
+        c.refused += size;
+        this.kv.put('state', c);
+      }
+      return true;
+    }
+    return false;
+  }
+  async observe(
+    input: Omit<MetricBatch, 'events'> & { events: (Observation & { receivedAt?: number })[] },
+    projection = false,
+  ) {
+    valid(
+      typeof input.id === 'string' &&
+        input.id.length <= 256 &&
+        input.id.length > 0 &&
+        Array.isArray(input.events) &&
+        input.events.length > 0 &&
+        input.events.length <= 100,
+    );
+    input.events.forEach(validate);
+    this.atomic(() => this.init());
+    if (this.atomic(() => this.saturated(this.counters(), Date.now(), input.events.length, projection)))
+      return false;
+    const salt = this.kv.get<string>('salt');
+    const digest = async (text: string) => {
+      const bytes = await crypto.subtle.digest(
+        'SHA-256',
+        new TextEncoder().encode(JSON.stringify([salt, text])),
+      );
+      return Array.from(new Uint8Array(bytes).slice(0, 16), (b) => b.toString(16).padStart(2, '0')).join('');
+    };
+    const keys = [...new Set(input.events.map((e) => e.unit + ':' + e.subject))];
+    const ranks = new Map(await Promise.all(keys.map(async (key) => [key, await digest(key)] as const)));
+    const receipt = await digest(input.id);
+    const now = Date.now();
+    const result = this.atomic(() => {
+      const c = this.counters();
+      if (this.saturated(c, now, input.events.length, projection)) return false;
+      this.sql.exec(
+        'DELETE FROM receipts WHERE key IN (SELECT key FROM receipts WHERE expires<=? LIMIT 4)',
+        now,
+      );
+      if (!this.sql.exec('INSERT OR IGNORE INTO receipts VALUES(?,?)', receipt, now + 120000).rowsWritten)
+        return false;
+      c.used += input.events.length;
+      const pending = new Map<string, Summary>();
+      const plans = this.kv.get<Plan[]>('rules') ?? [];
+      const samples = new Map<string, { metric: string; day: number; sample: DaySample; dirty: boolean }>();
+      const groups = new Map<string, Observation[]>();
+      let full = false;
+      for (const event of input.events) {
+        const { signal, unit, count = 1, value = 1 } = event;
+        let dimension = event.dimension ?? '';
+        const at = event.receivedAt ?? now;
+        valid(Number.isSafeInteger(at) && at <= now + 60000 && at > now - 60 * DAY);
+        const rank = ranks.get(unit + ':' + event.subject)!;
+        if (event.discovery) {
+          const hour = floor(now, HOUR);
+          if (c.discovery?.hour !== hour) c.discovery = { hour, labels: [] };
+          if (!c.discovery.labels.includes(dimension)) {
+            if (c.discovery.labels.length < 8) c.discovery.labels.push(dimension);
+            else dimension = 'other';
+          }
+        }
+        const hour = floor(at, HOUR);
+        const key = JSON.stringify([hour, unit, signal, dimension]);
+        let row = pending.get(key);
+        if (!row) {
+          const old = this.get('series', key);
+          if (!old && c.series >= (projection ? SERIES : SERIES - 60000)) {
+            if (!full) this.kv.put('lost', floor(now, 60000));
+            c.refused++;
+            full = true;
+            continue;
+          }
+          if (!old) c.series++;
+          row = old
+            ? (JSON.parse(old) as Summary)
+            : { signal, unit, hour, dimension, count: 0, total: 0, bins: Array(16).fill(0) };
+          pending.set(key, row);
+        }
+        if (!event.discovery) {
+          const group = groups.get(rank) ?? [];
+          group.push(event);
+          groups.set(rank, group);
+        }
+        if (!event.discovery)
+          for (const { rule } of plans) {
+            if (rule.signal !== signal || rule.unit !== unit) continue;
+            const offset = rule.offsetMinutes * 60000;
+            const day = floor(at + offset, DAY) - offset;
+            const sampleKey = rule.id + ':' + day;
+            if (!samples.has(sampleKey)) {
+              const existing = this.sql
+                .exec<{ data: string }>('SELECT data FROM samples WHERE metric=? AND day=?', rule.id, day)
+                .toArray()[0];
+              samples.set(sampleKey, {
+                metric: rule.id,
+                dirty: false,
+                day,
+                sample: existing ? JSON.parse(existing.data) : { ranks: [], overflow: false },
+              });
+            }
+            const entry = samples.get(sampleKey)!;
+            if (sampleDay(entry.sample, rank)) entry.dirty = true;
+          }
+        const bin = Math.min(15, Math.floor(Math.log2(1 + Math.abs(value))));
+        row.bins[bin] = row.bins[bin]! + count;
+        row.count += count;
+        row.total += value * count;
+        c.accepted++;
+      }
+      for (const [rank, items] of groups) this.feature(items, rank, now, c);
+      for (const { metric, day, sample, dirty } of samples.values())
+        if (dirty)
+          this.sql.exec('INSERT OR REPLACE INTO samples VALUES(?,?,?)', metric, day, JSON.stringify(sample));
+      for (const [key, row] of pending) this.set('series', key, row.hour + 60 * DAY, JSON.stringify(row));
+      c.updated = now;
+      this.kv.put('state', c);
+      return !full;
+    });
+    if (result || this.kv.get<number>('alarmAt') === undefined) await this.wake();
+    return result;
+  }
+  private feature(items: Observation[], rank: string, now: number, c: Counters) {
+    const e = items.find((item) => item.start) ?? items[0]!;
+    const week = floor(now, WEEK);
+    const key = e.unit + ':' + rank;
+    const old = this.get('features', key);
+    let row: Feature | undefined = old ? (JSON.parse(old) as Feature) : undefined;
+    if (row && now >= row.week + 5 * WEEK) return;
+    if (!row && e.start) {
+      const group = e.unit + ':' + week;
+      const cohort = JSON.parse(this.get('cohorts', group) ?? '{"n":0,"size":0,"max":""}') as {
+        n: number;
+        size: number;
+        max: string;
+      };
+      if (cohort.size < K && c.features >= 20000) return;
+      const expires = week + 8 * WEEK;
+      // Once overflow is established, rejected ranks cannot affect the estimate.
+      if (cohort.n > K && rank >= cohort.max) return;
+      cohort.n = Math.min(K + 1, cohort.n + 1);
+      if (cohort.size < K || rank < cohort.max) {
+        if (cohort.size === K) {
+          const evicted = e.unit + ':' + cohort.max;
+          this.preserve('features', evicted);
+          this.sql.exec("DELETE FROM records WHERE kind='features' AND key=?", evicted);
+        } else {
+          cohort.size++;
+          c.features++;
+        }
+        row = { unit: e.unit, week, source: '', counts: {}, truncated: false };
+        if (cohort.n > K) {
+          const largest = this.sql
+            .exec<{ key: string }>(
+              "SELECT key FROM records WHERE kind='features' AND expires=? AND key>=? AND key<? ORDER BY key DESC LIMIT 1",
+              week + 5 * WEEK,
+              e.unit + ':',
+              e.unit + ';',
+            )
+            .toArray()[0];
+          cohort.max = largest && largest.key > key ? largest.key.slice(e.unit.length + 1) : rank;
+        } else if (rank > cohort.max) cohort.max = rank;
+      }
+      this.set('cohorts', group, expires, JSON.stringify({ ...cohort, week, unit: e.unit }));
+    }
+    if (!row) return;
+    for (const e of items) {
+      if (!row.source && e.source) row.source = e.source;
+      const field = Math.floor((now - row.week) / WEEK) + ':' + e.signal;
+      if (Object.hasOwn(row.counts, field) || Object.keys(row.counts).length < 64) {
+        const n = (row.counts[field] ?? 0) + (e.count ?? 1);
+        row.counts[field] = Math.min(65535, n);
+        if (n > 65535) row.truncated = true;
+      } else row.truncated = true;
+    }
+    this.set('features', key, row.week + 5 * WEEK, JSON.stringify(row));
+  }
+  status(): MetricStatus {
+    this.atomic(() => this.init());
+    const { accepted, refused, updated, series, features } = this.counters();
+    const first = this.sql
+      .exec<{ k: string | null }>("SELECT min(key) k FROM records WHERE kind='hourly'")
+      .one().k;
+    return {
+      accepted,
+      refused,
+      updated,
+      rows: series,
+      features,
+      earliest: first ? Number(first) : null,
+      capacity: SERIES,
+    };
+  }
+  async page(id: string | null, cursor: number): Promise<ExportPage> {
+    const result = this.atomic<ExportPage>(() => {
+      this.init();
+      valid(Number.isSafeInteger(cursor) && cursor >= 0);
+      let snap = this.kv.get<Snapshot>('snapshot');
+      if (id === null) {
+        valid(cursor === 0);
+        this.sql.exec('DELETE FROM before_image');
+        const boundary = this.sql.exec<{ id: number }>('SELECT coalesce(max(id),0) id FROM records').one().id;
+        snap = {
+          id: crypto.randomUUID(),
+          at: Date.now(),
+          expires: Date.now() + 600000,
+          changes: 0,
+          boundary,
+        };
+        this.kv.put('snapshot', snap);
+        this.kv.put('snapshotReport', this.frequencyReport());
+      }
+      invariant(
+        snap && (id === null || id === snap.id) && Date.now() < snap.expires,
+        'unavailable',
+        'Expired snapshot',
+      );
+      const pageRows = this.sql.exec<{ id: number; kind: string; data: string }>(
+        `
+        SELECT r.id,r.kind,r.data FROM records r WHERE r.id>? AND r.id<=?
+        AND NOT EXISTS (SELECT 1 FROM before_image b WHERE b.id=r.id)
+        UNION ALL SELECT id,kind,data FROM before_image WHERE id>?
+        ORDER BY id LIMIT 1025`,
+        cursor,
+        snap.boundary,
+        cursor,
+      );
+      const records: { id: number; kind: string; data: string }[] = [];
+      let next: number | null = null;
+      let bytes = 0;
+      for (const record of pageRows) {
+        // Stored fields are restricted to ASCII. Charge twice the data length for JSON escaping.
+        bytes += record.data.length * 2 + 64;
+        if (records.length === 1024 || (records.length && bytes > 1024 * 1024)) {
+          next = records.at(-1)!.id;
+          break;
+        }
+        records.push(record);
+      }
+      const rows = records.map(({ kind, data }) => {
+        if (kind === 'cohorts') {
+          const { max, n, size, unit, week } = JSON.parse(data);
+          const overflow = n > size;
+          const estimated = overflow
+            ? Math.max(size, ((size - 1) * 2 ** 48) / (parseInt(max.slice(0, 12), 16) + 1))
+            : size;
+          data = JSON.stringify({ size, unit, week, estimated, overflow, inclusion: size / estimated });
+        }
+        return { table: kind === 'closed' ? 'features' : kind, data };
+      });
+      if (cursor === 0)
+        for (const view of this.kv.get<object[]>('snapshotReport') ?? [])
+          rows.push({ table: 'frequency', data: JSON.stringify(view) });
+      return {
+        cursor,
+        version: 1,
+        snapshot: snap.id,
+        at: snap.at,
+        rows,
+        next,
+      };
+    });
+    if (id === null) await this.wakeAt(result.at + 600000);
+    return result;
+  }
+}

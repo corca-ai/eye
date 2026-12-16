@@ -7,11 +7,20 @@ import { randomUUID } from 'node:crypto';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 async function main() {
+  if (process.argv[2] === 'export') {
+    const { spawnSync } = await import('node:child_process');
+    const result = spawnSync('uv', ['run', '--no-project', '--python', '3.12', '--with', 'duckdb==1.4.4', 'python',
+      join(root, 'scripts/export.py'), ...process.argv.slice(3)], { stdio: 'inherit' });
+    if (result.error) throw result.error;
+    process.exitCode = result.status ?? 1;
+    return;
+  }
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     name: { type: 'string', default: 'eye' }, 'account-id': { type: 'string' },
     help: { type: 'boolean' },
   } });
   if (values.help) {
+    console.log('eye export <ndjson-or-https-endpoint> --out <directory>');
     console.log('eye init <directory> --account-id <32 hex characters> [--name eye]'); return;
   }
   const [command, directory] = positionals;

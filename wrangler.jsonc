@@ -20,6 +20,10 @@
       {
         "name": "SITES",
         "class_name": "SiteControl"
+      },
+      {
+        "name": "METRICS",
+        "class_name": "MetricStore"
       }
     ]
   },
@@ -42,6 +46,10 @@
   },
   "exports": {
     "SiteControl": {
+      "type": "durable-object",
+      "storage": "sqlite"
+    },
+    "MetricStore": {
       "type": "durable-object",
       "storage": "sqlite"
     }

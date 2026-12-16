@@ -35,6 +35,33 @@ export class SiteControl extends StoredObject {
     if (this.learning.migratedDeadlines) void this.ctx.blockConcurrencyWhile(() => this.scheduleLearning(Date.now()));
     ExperimentState.initialize(this.sql);
   }
+  /** One synchronous debit per server packet, independent of behaviour capacity. */
+  reserveLearning(events: number, bytes: number, exposure: boolean) {
+    const minute = Math.floor(Date.now() / 60000);
+    const previous = this.kv.get<{minute:number; events:number; bytes:number}>('admission');
+    const used = previous?.minute === minute ? previous : { minute, events: 0, bytes: 0 };
+    invariant(Number.isSafeInteger(events) && events > 0 && Number.isSafeInteger(bytes) && bytes > 0,
+      'invalid_input', 'Invalid packet cost');
+    if (used.events + events > (exposure ? 8000 : 10000) ||
+        used.bytes + bytes > (exposure ? 8000000 : 10000000) || this.sql.databaseSize > 4_000_000_000) return false;
+    this.kv.put('admission', {minute,events:used.events+events,bytes:used.bytes+bytes});
+    return true;
+  }
+  /** Explicit allowlist. Never export raw event IDs, identities or exposure receipts. */
+  reportPage(index: number, after: number) {
+    const tables = ['goals','goal_history','experiments','local_arm_moments','dashboard_state',
+      'dashboard_buckets','dashboard_policies','hourly_goals','hourly_goal_state','summary_config','summary_buckets'];
+    const table = tables[index];
+    invariant(table && Number.isSafeInteger(index) && Number.isSafeInteger(after) && after>=0,
+      'invalid_input','Invalid report cursor');
+    const rows = this.sql.exec(`SELECT rowid AS seq,* FROM ${table} WHERE rowid>? ORDER BY rowid LIMIT 32`,after).toArray();
+    const records = rows.map(({seq:_, ...row}) => ({
+      table, data:JSON.stringify(table==='experiments' ? this.state(String(row.experiment_id)).getConfig() : row)
+    }));
+    const next = rows.length===32 ? {index,after:Number(rows.at(-1)!.seq)} :
+      index+1<tables.length ? {index:index+1,after:0} : null;
+    return {records,next};
+  }
   private state(experimentId: string): ExperimentState { return new ExperimentState(this.sql, this.kv, id(experimentId, 'experimentId')); }
   private checkSite(siteId: string): void {
     id(siteId, 'siteId'); const previous = this.kv.get<string>('siteId');
@@ -152,7 +179,7 @@ export class SiteControl extends StoredObject {
   hourlyGoalStatus() { return this.learning.hourlyGoals.status(Date.now()); }
   hourlyGoals(input: HourlyGoalQuery) { return this.learning.hourlyGoals.query(input, Date.now()); }
   /** Queue ingestion and reward updates commit together. Only this batch is sorted. */
-  async consumeLearning(siteId: string, events: readonly EyeEvent[], receivedAt?: readonly number[]): Promise<boolean[]> {
+  async consumeLearning(siteId: string, events: readonly EyeEvent[], receivedAt?: readonly number[], projectNew = false): Promise<boolean[]> {
     this.checkSite(siteId);
     invariant(events.length <= 100 && (receivedAt === undefined || receivedAt.length === events.length), 'invalid_input', 'Invalid learning batch');
     const now = Date.now();
@@ -162,7 +189,7 @@ export class SiteControl extends StoredObject {
       // events still use history; no cache survives an administrative change.
       const definitions = new Map<string, GoalDefinition | null>();
       const assignments = new Map<string, boolean>();
-      const { accepted, diagnostics } = this.learning.accept(events, now,
+      const { accepted, diagnostics, fresh } = this.learning.accept(events, now,
         goal => {
           if (!definitions.has(goal.goalId)) definitions.set(goal.goalId, this.getGoal(goal.goalId));
           const current = definitions.get(goal.goalId)!;
@@ -178,7 +205,7 @@ export class SiteControl extends StoredObject {
       if (rejectedExposures) console.warn(JSON.stringify({ component: 'eye', operation: 'learning_rejected_exposures', siteId, count: rejectedExposures, code: 'conflict' }));
       if (Object.values(diagnostics).some(value => value > 0))
         console.log(JSON.stringify({ component: 'eye', operation: 'learning_approximation', siteId, ...diagnostics }));
-      return accepted;
+      return projectNew ? fresh : accepted;
     });
     await this.scheduleLearning(now);
     return accepted;
