@@ -1,20 +1,20 @@
 import { invariant } from './core/errors.js';
 
-/** 호스트 전용 cid 쿠키 설정. 수명만 초 단위이며 SDK의 다른 기간은 ms다. */
+/** Host-only cid cookie settings. Cookie lifetime uses seconds. SDK durations otherwise use ms. */
 export interface CidCookieOptions {
   /** Host-only ASCII HTTP token name. Defaults to `cid`. */
   readonly name?: string;
   /** Lifetime in seconds; this option follows HTTP cookie units. Defaults to one year. */
   readonly maxAgeSeconds?: number;
 }
-/** 요청에서 재사용하거나 새로 생성한 cid와 필요한 응답 쿠키 헤더. */
+/** Reused or newly issued cid and the optional response cookie header. */
 export interface CidCookie {
   readonly cid: string;
   /** Append to Set-Cookie only when non-null; never replace the host's other cookies. */
   readonly setCookie: string | null;
 }
 
-/** cid가 없거나 잘못됐으면 UUID와 Set-Cookie를 만든다. 기존 쿠키면 setCookie=null. Path=/, HttpOnly, SameSite=Lax, HTTPS에서 Secure를 사용한다. */
+/** Issue a UUID and Set-Cookie on missing or invalid cid. Otherwise setCookie is null. Uses Path=/, HttpOnly, SameSite=Lax and Secure on HTTPS. */
 export function getOrCreateCid(request: Request, options: CidCookieOptions = {}): CidCookie {
   const name = options.name ?? 'cid';
   const maxAge = options.maxAgeSeconds ?? 31_536_000;

@@ -13,28 +13,28 @@ import type { AssignedDecision, EyeService } from './transport.js';
 export const MAX_EVENT_BYTES = 100_000;
 export const MAX_BATCH_BYTES = 240_000;
 const encoder = new TextEncoder();
-/** eventId 기본 UUID, occurredAt 기본 현재 시각(Unix ms). 미래 시각·발생 후 15초 초과 외부 제출은 거절한다.
- * 재전송은 두 값과 subject·payload를 보존하며 같은 접수 기한을 따른다. Queue 이후 재시도는 최초 서버 수신 시각을 유지한다. */
+/** Defaults to a UUID and the current Unix time in ms. External submissions must be between zero and 15 seconds old.
+ * Retry with the same ID, time, subject and payload within that limit. Queue retries preserve first server receipt time. */
 export type EventInput<T> = Omit<T, 'kind' | 'eventId' | 'occurredAt'> & { eventId?: string; occurredAt?: number };
-/** accepted는 로컬 검증 성공이지 영속 저장 확인이 아니다. 실패는 error.code와 message로 반환된다. */
+/** Local admission result. Persistence is still pending. Inspect error.code and error.message on refusal. */
 export type Submission = { accepted: true; eventId: string } | { accepted: false; error: { code: ErrorCode; message: string } };
 function rejection(code: ErrorCode, message: string): Submission { return { accepted: false, error: { code, message } }; }
-/** 요청별 서버 SDK 설정. 사용자 신원은 각 수집·배정 호출에 전달한다. */
+/** Per-request server configuration. Supply identity on each decision and submission. */
 export interface EyeOptions {
-  /** 요청별 수집·대기열·속성 예산. 초과는 접수 전 거절하며 자동 샘플링하지 않는다. */
+  /** Request, pending queue and attribute budgets. Excess submissions are rejected before admission without sampling. */
   collectionLimits?: Partial<CollectionLimits>;
-  /** 빠른 배정의 서명·세션·정책 캐시 설정. 생략하면 decide는 배정을 준비하거나 재사용할 수 없다. */
+  /** Signing, session and shared policy settings. Required for local assignment and reuse. */
   decisions?: DecisionOptions;
-  /** 호스트 Wrangler의 Eye Worker Service Binding. */
+  /** Service binding to the private Eye Worker. */
   service: EyeService;
-  /** 현재 요청의 실행 컨텍스트. 수집과 배정 준비를 waitUntil에 등록한다. */
+  /** Current request context. Delivery and policy preparation use waitUntil. */
   ctx: Pick<ExecutionContext, 'waitUntil'>;
   /** Reports background delivery failures. Exceptions from this hook never fail host requests. */
   onError?: (error: unknown) => void;
 }
 export function encodedSize(value: unknown): number { return encoder.encode(JSON.stringify(value)).byteLength; }
 
-/** 요청마다 생성한다. 관리·조회만 필요하면 decisions 설정을 생략할 수 있다. */
+/** Create once per request. Management and reporting can omit decisions. */
 export function createEye(options: EyeOptions) {
   // Admission reserves the exact UUID width that the bound Worker stamps.
   const siteId = '00000000-0000-0000-0000-000000000000', service = options.service;
@@ -109,18 +109,17 @@ export function createEye(options: EyeOptions) {
   let runtime: ReturnType<typeof decisionRuntime> | undefined;
   const decisions = () => runtime ??= decisionRuntime(service, options.ctx, options.decisions, report);
   return {
-    /** 사용 가능한 정책 캐시로 준비하고 오래된 캐시는 백그라운드 갱신한다. 캐시가 없거나 forceRefresh=true이면 정책 조회를 기다린다. decisions.secret 필요. 반환 token은 미배정이면 null이며 호출자가 저장한다. 문맥이 바뀌면 onPrepared에도 전달한다. */
+    /** Reuse a valid policy and refresh stale entries in the background. Await a lookup on a miss or forceRefresh. Requires decisions.secret. Persist the returned token if assigned or use onPrepared for changes. */
     prepare: (input: { subject: Subject; experimentId: string; context?: import('./core/local-assignment.js').LocalAssignmentContext; forceRefresh?: boolean }) => decisions().prepare(parseSubject(input.subject), id(input.experimentId, 'experimentId'), input.context, input.forceRefresh),
-    /** 이 인스턴스가 복원·갱신한 실험별 토큰을 반환한다. 노출 후 호출해 응답 쿠키에 저장한다. 로컬 서명만 기다리며 onPrepared의 저장 완료는 기다리지 않는다. */
+    /** Return restored or updated tokens by experiment after local signing. Read after exposure for response cookies. Host persistence may still be pending. */
     state: (): Promise<Record<string, string>> => {
       if (runtime) return runtime.state();
       const tokens = options.decisions?.tokens;
       return tokens && Object.keys(tokens).length ? decisions().state() : Promise.resolve({});
     },
-    /** 일반 사건을 분석에 기록한다. name은 서비스가 정의한다. goal 학습을 직접 발생시키지 않는다. */
-    /** 사이트가 확정한 골을 전달한다. goalId는 먼저 등록한다. value는 모든 골에서 같은 단위의 유한한 값이며 음수·0도 허용한다. */
+    /** Report a confirmed, registered goal. Use a common unit for all finite values, including zero and negative values. */
     goal: (input: EventInput<GoalEvent>): Submission => submit(() => ({ ...base(input), kind: 'goal' })),
-    /** arm을 실제 적용한 뒤 assigned decision을 그대로 전달한다. 기존 연동의 속성 입력은 수집 경계에서 제외한다. */
+    /** Pass the original assigned decision after applying its arm. Collection strips legacy attributes. */
     expose: (input: { subject: Subject; decision: AssignedDecision; eventId?: string; occurredAt?: number; userAttributes?: Attributes; attributes?: Attributes; defaultReason?: import('./core/types.js').DefaultReason }): Submission => {
       let commit: (() => void) | undefined;
       return submit(() => {
@@ -133,19 +132,19 @@ export function createEye(options: EyeOptions) {
         return { ...event, kind: 'exposure', assignment: decision.assignment, sample: { sampleId: exposed.sampleId, startAt: exposed.startAt }, attributionWindowMs: exposed.attributionWindowMs };
       }, () => commit?.());
     },
-    /** 로그인 시 cid와 인증된 uid를 기록해 익명 노출의 귀속을 연결한다. 호스트가 이전 배정 토큰을 비워야 하며 이 호출이 세션을 수정하지는 않는다. */
+    /** Record the authenticated uid with its cid to link anonymous exposures. The host must clear old assignment tokens and update its own session. */
     identify: (input: EventInput<IdentityEvent> & { subject: Subject & { uid: string } }): Submission => submit(() => ({ ...base(input), kind: 'identify' })),
     /** Confirm a signed-out state. Preserves an existing anonymous segment; ends a previous authenticated one. */
     anonymous: (input: EventInput<IdentityEvent>): Submission => submit(() => ({ ...base(input), kind: 'anonymous' })),
-    /** uid 없이 현재 cid를 기록해 새 익명 구간을 시작한다. 호스트가 이전 배정 토큰을 비우고 새 신원으로 요청 클라이언트를 만든다. */
+    /** Start a new anonymous segment with cid alone. Clear old tokens and create a client for the new identity. */
     logout: (input: EventInput<IdentityEvent>): Submission => submit(() => ({ ...base(input), kind: 'logout' })),
-    /** 유효한 로컬 정책으로 선택·재사용한다. 서명 검증은 기다리지만 원격 조회는 기다리지 않는다. assigned가 아니면 기본 화면을 사용하고 expose하지 않는다. */
+    /** Use a valid local policy. Signature verification is asynchronous but no remote lookup is awaited. Only expose assigned decisions. */
     decide: (input: { subject: Subject; experimentId: string; context?: import('./core/local-assignment.js').LocalAssignmentContext }) => decisions().decide(parseSubject(input.subject), id(input.experimentId, 'experimentId'), input.context),
     /** Select a declared default using valid local authority; never waits for a policy RPC. */
     decideDefault: (input: { subject: Subject; experimentId: string; defaultArm: string; context?: import('./core/local-assignment.js').LocalAssignmentContext }) => decisions().decideDefault(parseSubject(input.subject), id(input.experimentId, 'experimentId'), id(input.defaultArm, 'defaultArm'), input.context),
     /** Signed default observation state, persisted independently of policy holds. */
     defaultState: (): Promise<Record<string, string>> => decisions().defaultState(),
-    /** 대기 중인 사건의 Queue 접수를 기다린다. 실패하면 reject하며 SDK가 자동 재전송하지 않는다. 학습·분석 반영 완료는 보장하지 않는다. 일반 요청은 waitUntil 전송으로 충분하다. */
+    /** Await Queue admission for pending events. A failed send rejects without automatic retry. Learning and reports can lag. Ordinary requests use waitUntil. */
     flush,
     analytics: {
       summaries: {
@@ -155,57 +154,57 @@ export function createEye(options: EyeOptions) {
         hours: () => service.hourlyGoalStatus(),
         /** Read all accepted goals by finalized receipt hour. */
         series: query => service.hourlyGoals(query),
-        /** 관리 경로에서 자주 쓰는 ID만 활성화한다. 설정 변경은 집계를 초기화한다. */
+        /** Enable frequently queried IDs from an administrative route. Changing the set resets all optional summaries. */
         configure: input => service.configureSummaries(input),
-        /** 집계 시작 시각·상태를 확인한다. */
+        /** Read summary collection status and coverage. */
         status: () => service.summaryStatus(),
-        /** 선택적 요약의 전체 UTC 시간 구간 합계·평균을 조회한다. 늦은 골·관측 마감으로 과거 값도 바뀔 수 있다. */
+        /** Read optional sums and means over whole UTC hours. Later processing can change earlier values. */
         query: input => service.querySummary(input),
       } satisfies SummariesAPI,
     },
-    /** 신뢰할 수 있는 관리 경로에서 사용한다. */
+    /** Use from a trusted administrative route. */
     experiments: {
-      /** 최초 정의를 등록한다. 같은 최초 정의로 재호출하면 현재 정의를 반환하며, 다른 최초 정의는 conflict다. */
+      /** Register the initial definition. Repeating it returns the current definition. A different initial definition fails with conflict. */
       create: (input: CreateExperiment) => { return service.createExperiment(parseCreateExperiment(input));
       },
-      /** 현재 실험 정의를 반환한다. 없으면 not_found 오류. */
+      /** Read the current experiment or fail with not_found. */
       get: (experimentId: string) => service.getExperiment(id(experimentId, 'experimentId')),
-      /** ID 오름차순 목록. after는 제외할 마지막 ID, limit 기본 100·최대 1000. 삭제된 실험도 포함한다. */
+      /** List by ascending ID including deleted experiments. The after cursor is exclusive. Limit defaults to 100 and cannot exceed 1000. */
       list: (options: { after?: string; limit?: number } = {}) => service.listExperiments(options.after, options.limit),
-      /** 설정 patch를 반영한다. 배정 전략 변경은 학습을 유지하고 관측·귀속·학습 반감기·유지 기간 변경은 새 학습 세대를 시작한다. 기존 배정의 설정·최소 유지 기간은 보존한다. */
+      /** Patch settings. Strategy changes preserve learning. Window, half-life and hold changes start a generation. Existing assignments keep their settings. */
       update: (experimentId: string, input: Partial<ExperimentSettings>) => service.updateExperiment(id(experimentId, 'experimentId'), input),
-      /** 활성 arm을 추가한다. 기존 arm은 그대로 반환하며 삭제된 ID는 재사용할 수 없다. */
+      /** Add an arm, active by default. Existing definitions are immutable and deleted IDs cannot be reused. */
       addArm: (experimentId: string, arm: ArmInput) => service.addArm(id(experimentId, 'experimentId'), canonicalArm(arm)),
-      /** arm을 일시중지한다. 정책에 반영되면 최소 유지 기간보다 우선하며 로컬 정책에는 갱신 지연이 있다. */
+      /** Pause an arm. Once refreshed, the policy overrides the minimum hold. */
       pauseArm: (experimentId: string, armId: string) => service.setArmStatus(id(experimentId, 'experimentId'), id(armId, 'armId'), 'paused'),
-      /** 일시중지한 arm을 재개한다. 삭제된 arm은 재개할 수 없다. */
+      /** Resume a paused arm. Deleted arms cannot resume. */
       resumeArm: (experimentId: string, armId: string) => service.setArmStatus(id(experimentId, 'experimentId'), id(armId, 'armId'), 'active'),
-      /** 실험 전체를 일시중지한다. 기존 이력과 보상은 유지한다. */
+      /** Pause the experiment while retaining history and rewards. */
       pause: (experimentId: string) => service.setExperimentStatus(id(experimentId, 'experimentId'), 'paused'),
-      /** 실험 전체를 재개한다. 개별 arm의 중지 상태는 유지한다. */
+      /** Resume the experiment while preserving individual arm states. */
       resume: (experimentId: string) => service.setExperimentStatus(id(experimentId, 'experimentId'), 'active'),
-      /** 실험을 영구 비활성화한다. 이력은 보존하고 ID 재사용·재개를 금지한다. */
+      /** Permanently disable the experiment and reserve its ID. History remains available. */
       delete: (experimentId: string) => service.setExperimentStatus(id(experimentId, 'experimentId'), 'deleted'),
-      /** arm을 영구 비활성화한다. 과거 노출의 지연 보상은 귀속 규칙을 따르며 ID를 재사용하지 않는다. */
+      /** Permanently disable the arm and reserve its ID. Prior exposures remain subject to attribution rules. */
       deleteArm: (experimentId: string, armId: string) => service.setArmStatus(id(experimentId, 'experimentId'), id(armId, 'armId'), 'deleted'),
-      /** 중앙의 현재 감쇠 정책. 사용자별 held 배정 확률이나 최신 수집 완료를 뜻하지 않는다. */
+      /** Read the current central policy. Held assignments and pending events can produce different observed traffic. */
       policy: (experimentId: string) => service.getPolicy(id(experimentId, 'experimentId')),
     },
     goals: {
-      /** ID만 등록한다. 가치·달성 조건은 서비스가 goal 호출마다 제공한다. 기존 ID는 현재 정의 반환, 삭제 ID 재사용은 거절한다. */
+      /** Register a goal ID. The host supplies its value on occurrence. Existing definitions are returned and deleted IDs cannot be reused. */
       create: (goalId: string) => service.createGoal(id(goalId, 'goalId')),
-      /** 없으면 null. 실험 get은 없으면 not_found 오류라는 차이가 있다. */
+      /** Read a goal or return null if absent. */
       get: (goalId: string) => service.getGoal(id(goalId, 'goalId')),
-      /** goalId 오름차순 정의 목록. after는 제외할 마지막 ID, limit 기본 100·최대 1000. 삭제된 골도 포함한다. */
+      /** List by ascending goal ID including deleted goals. The after cursor is exclusive. Limit defaults to 100 and cannot exceed 1000. */
       list: (options: { after?: string; limit?: number } = {}) => service.listGoals(options.after, options.limit),
-      /** 일시중지 이후 발생한 골을 무시한다. 늦게 도착한 사건은 발생 당시 상태로 판단한다. */
+      /** Ignore occurrences during the pause. Late arrivals use goal status at occurrence. */
       pause: (goalId: string) => service.setGoalStatus(id(goalId, 'goalId'), 'paused'),
-      /** 일시중지한 골을 재개한다. 재개 이후 발생한 사건을 수집한다. */
+      /** Resume collection for subsequent occurrences. */
       resume: (goalId: string) => service.setGoalStatus(id(goalId, 'goalId'), 'active'),
-      /** 골을 영구 비활성화한다. 기존 기록·보상을 유지하고 ID 재사용을 금지한다. */
+      /** Permanently disable the goal and reserve its ID. Existing records and rewards remain. */
       delete: (goalId: string) => service.setGoalStatus(id(goalId, 'goalId'), 'deleted'),
     },
   };
 }
-/** createEye의 요청별 클라이언트. 수집은 Submission, 관리·조회·준비는 실패할 수 있는 Promise를 반환한다. */
+/** Per-request server client. Collection returns Submission. Management, reporting and preparation return promises that can reject. */
 export type EyeClient = ReturnType<typeof createEye>;

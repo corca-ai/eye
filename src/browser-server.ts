@@ -10,19 +10,19 @@ import type { Attributes, Subject } from './core/types.js';
 import type { AssignedDecision } from './transport.js';
 import type { BrowserSnapshot, BrowserEventResult } from './browser-types.js';
 
-/** 인증된 서버 요청마다 구성한다. prepare에는 decisions.secret도 필요하다. */
+/** Configure per authenticated server request. Preparation also requires decisions.secret. */
 export interface BrowserServerOptions extends EyeOptions {
-  /** 호스트 인증에서 확정한다. 브라우저가 보낸 subject를 그대로 신뢰하지 않는다. */
+  /** Derive identity from host authentication. Never trust a browser-supplied subject. */
   subject: Subject;
   /** Server-owned allowlist of performance defaults. Never accept this map from request JSON. */
   defaultArms?: Readonly<Record<string, string>>;
   /** Host-authenticated browser binding, stable across login/logout, never taken from request JSON. */
   browserBinding: string;
-  /** 브라우저와 공유하는 비밀이 아닌 인증 세대. 로그인·로그아웃·계정 변경마다 바꾼다. */
+  /** Non-secret authentication epoch shared with the browser. Rotate on login, logout and account switches. */
   scope: string;
   /** Secret of at least 32 UTF-8 bytes; kept on server. Domain-separated from decision signing. */
   receiptSecret: string;
-  /** 기존 증표와의 호환을 위한 입력. 학습과 집계에 사용하지 않는다. */
+  /** Compatibility input for receipts. Excluded from learning and aggregates. */
   userAttributes?: Attributes;
 }
 const encoder = new TextEncoder();
@@ -30,7 +30,7 @@ const grace = 15_000;
 function encode(bytes: Uint8Array) { return btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', ''); }
 function decode(text: string) { return Uint8Array.from(atob(text.replaceAll('-', '+').replaceAll('_', '/')), c => c.charCodeAt(0)); }
 
-/** 요청별 브라우저 준비·노출 어댑터. 호스트가 인증·동일 Origin POST·허용 실험·본문 크기를 확인한 뒤 호출한다. */
+/** Per-request browser adapter. The host checks authorization, same-origin POST, allowed experiments and body size. */
 export function createEyeBrowserServer(options: BrowserServerOptions) {
   const eye = createEye(options), subject = parseSubject(options.subject);
   const userAttributes = attributes(options.userAttributes ?? {}, collectionLimits(options.collectionLimits));
@@ -138,8 +138,8 @@ export function createEyeBrowserServer(options: BrowserServerOptions) {
     prepare: (experimentIds: readonly string[], previous: unknown = {}, previousDefaults: unknown = {}) => snapshot(experimentIds, previous, previousDefaults, true),
     /** Navigation bootstrap from trusted local authority and local crypto only; no awaited policy lookup. */
     snapshot: (experimentIds: readonly string[], previous: unknown = {}, previousDefaults: unknown = {}) => snapshot(experimentIds, previous, previousDefaults, false),
-    /** 최대 50노출·48KB를 검증하고 Queue 접수를 기다린다. 같은 browserBinding이면 인증 전환 전 증표의 원래 신원을 보존한다.
-     * 사건별 거절은 accepted:false, 배치 오류·일시적 미래 시각·Queue 실패는 reject한다. 재시도는 원래 payload를 유지한다. */
+    /** Validate up to 50 exposures within 48 KB and await Queue admission. A matching browserBinding preserves the original identity across authentication changes.
+     * Individual rejections return accepted:false. Batch errors, temporary clock skew and Queue failures reject the promise. Retry with the same payload. */
     async receive(input: unknown): Promise<BrowserEventResult[]> {
       invariant(Array.isArray(input) && input.length <= 50, 'invalid_input', 'At most 50 exposures per batch');
       invariant(encoder.encode(JSON.stringify(input)).length <= 48_000, 'invalid_input', 'Exposure batch exceeds 48 KB');

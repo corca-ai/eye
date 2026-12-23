@@ -4,11 +4,11 @@ import type { ArmStatus, Assignment, CreateExperiment, Decision, EventEnvelope, 
 import type { GoalDefinition } from './runtime/site.js';
 import type { UnreservedPolicyEvaluation } from './core/policy.js';
 
-/** statsAsOf는 현재 generation에 마지막 적용한 마감 구간의 기준 시각이며 null은 해당 세대의 적용 이력 없음. 전체 데이터 수신 완료 watermark가 아니다. */
+/** statsAsOf is the last applied closure reference time for this generation, or null before any closure. Ingestion may still be pending. */
 export interface PolicySnapshot extends UnreservedPolicyEvaluation {
   experimentId: string; generation: number; revision: number; statsAsOf: number | null;
 }
-/** 로컬 선택에 사용하는 발행 정책. sequence는 발행 순서, publishedAt은 발행 Unix ms이며 조회로 연장되지 않는다. */
+/** Published local policy. Sequence orders publications. Reads preserve the original publishedAt in Unix ms. */
 export interface PublishedPolicy extends PolicySnapshot {
   /** Automatically generated runtime identity; prevents cross-installation decision reuse. */
   installationId: string;
@@ -16,14 +16,14 @@ export interface PublishedPolicy extends PolicySnapshot {
   /** Immutable content for data arms; defaults remain host-owned. */
   armData?: Readonly<Record<string, import('./core/types.js').JsonValue>>;
   publishedAt: number; sequence: number;
-  /** 실험 전체의 상태와 신규 선택 가능한 arm ID 목록. */
+  /** Experiment status and arm IDs eligible for new selection. */
   status: ArmStatus; activeArms: string[];
 }
-/** reuseUntil은 이번 결정의 적용 기한(Unix 밀리초)이다. 정책 유효기간과 유지·관측 조건으로 결정하며 저장 문맥의 삭제 시각은 아니다.
- * policy가 null이면 등록되지 않은 실험이며 decision은 no_active_arm이다. */
+/** reuseUntil is the application deadline in Unix ms, determined by policy validity, holds and observation timing. Stored context can outlive it.
+ * A null policy means an unregistered experiment and a no_active_arm decision. */
 export interface PreparedDecision { decision: Decision; reuseUntil: number; policy: PublishedPolicy | null }
-/** 호스트 Worker의 Service Binding 타입. 바인딩 이름은 자유이며 일반 연동은 createEye로 호출한다.
- * 저수준 RPC 계약이며 호스트의 사용자 인증이나 HTTP 라우팅을 대신하지 않는다. */
+/** Service binding contract for a host Worker. Choose any binding name and use createEye for normal integration.
+ * Host authentication and HTTP routing remain the application's responsibility. */
 export interface EyeService {
   /** Runtime-generated identity for server-side receipt verification; never configured by the caller. */
   getInstallationId(): Promise<string>;
@@ -34,7 +34,7 @@ export interface EyeService {
   summaryStatus(): ReturnType<SummariesAPI['status']>;
   querySummary(input: Parameters<SummariesAPI['query']>[0]): ReturnType<SummariesAPI['query']>;
 
-  /** 등록되지 않은 실험은 오류가 아니라 null이다. 요청 경로가 등록 전의 ID를 조회할 수 있다. */
+  /** Return null for an unregistered experiment. Requests may reference an ID before registration. */
   getPublishedPolicy(experimentId: string, maxAgeMs?: number): Promise<PublishedPolicy | null>;
   ingest(events: readonly Omit<EventEnvelope, 'siteId'>[]): Promise<void>;
   createExperiment(input: CreateExperiment): Promise<Experiment>;
@@ -50,6 +50,6 @@ export interface EyeService {
   listGoals(after?: string, limit?: number): Promise<GoalDefinition[]>;
   setGoalStatus(goalId: string, status: GoalStatus): Promise<GoalDefinition>;
 }
-/** 실제 적용·노출 가능한 결정. decide/prepare의 status를 확인해 좁히고 원본 객체를 expose에 전달한다. */
+/** Narrow decide or prepare by status and pass the original assigned decision to expose after application. */
 export type AssignedDecision = Extract<Decision, { status: 'assigned' }>;
 export type { Assignment, GoalDefinition };

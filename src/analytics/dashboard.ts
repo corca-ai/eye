@@ -1,5 +1,5 @@
 import type { ArmStatus } from '../core/types.js';
-/** Whole-minute boundaries in ascending order, at most 60 days/256 buckets.
+/** Whole-minute boundaries in ascending order, at most 59 days/256 buckets.
  * A caller can supply local midnight boundaries, including DST and half-hour zones.
  * Queries read only durable aggregates; no raw SQL, cache miss work or backfill. */
 export interface DashboardQuery { experimentId: string; boundaries: number[] }

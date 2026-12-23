@@ -10,18 +10,18 @@ export interface PolicyArm {
 }
 export interface ArmEvaluation {
   readonly armId: string;
-  /** 시간 감쇠된 완료 표본 가중치 합. 정수 사용자 수가 아니다. */
+  /** Sum of time-decayed weights of completed observations. This can be fractional. */
   readonly weight: number;
-  /** 원래 가치 단위의 감쇠 평균. 해당 arm 자료가 없으면 전체 arm의 평균(전체도 없으면 0). */
+  /** Decayed mean in the original reward unit. An unseen arm uses the pooled mean, or zero without evidence. */
   readonly meanReward: number;
   /** Compare scores in shared scoreScale units to avoid raw-score overflow. */
   readonly score: number;
-  /** 현재 신규 선택의 확률. 기존 배정 유지 요청의 실제 노출 비율과 다르다. */
+  /** Probability for a new selection. Holds can change the actual exposure share. */
   readonly probability: number;
 }
 export interface PolicyEvaluation {
   readonly scoreScale: number;
-  /** 통계를 함께 비교한 기준 Unix 밀리초. 내부 DO 시각 차이 때문에 응답자의 벽시계보다 앞설 수 있다. */
+  /** Common evaluation time in Unix ms. Clock differences between objects can put it ahead of the caller. */
   readonly asOf: number;
   readonly arms: readonly ArmEvaluation[];
 }

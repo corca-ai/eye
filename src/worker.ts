@@ -1,4 +1,4 @@
-/** 설치 템플릿용 배포 진입점. 호스트 서비스는 @eye/workers의 SDK와 Service Binding을 사용한다. */
+/** Deployment entry for the installation template. Hosts use the SDK from @eye/workers with a service binding. */
 export { SiteControl } from './runtime/site.js';
 export { EyeWorker as default } from './runtime/service.js';
 export { MetricStore } from './runtime/metrics.js';

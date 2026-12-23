@@ -1,3 +1,4 @@
+import { localLinks } from './check-docs.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, readdir, access, writeFile, symlink, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -16,8 +17,8 @@ try {
   for (const file of await readdir(library, { recursive: true })) {
     if (!file.endsWith('.md')) continue;
     const markdown = await readFile(join(library, file), 'utf8');
-    for (const [, target] of markdown.matchAll(/\]\(([^)]+)\)/g)) {
-      if (!target.includes('://') && !target.startsWith('#')) {
+    for (const target of localLinks(markdown)) {
+      if (!target.startsWith('#')) {
         await access(join(library, dirname(file), target.split('#')[0]));
       }
     }

@@ -4,55 +4,54 @@ import { EyeError } from './core/errors.js';
 import { reportedInBackground } from './decisions.js';
 import type { Attributes, GoalEvent, Subject } from './core/types.js';
 
-/** 요청마다 생성하며 신원은 생성 당시 값으로 고정한다. 로그인 전환 뒤에는 새 인스턴스를 만든다. */
+/** Request-scoped client settings. Create a new instance when identity changes. */
 export interface EyeRequestOptions extends EyeOptions {
-  /** 서버 인증에서 확정한 신원. 이 인스턴스의 모든 수집·선택에 사용한다. */
+  /** Host-authenticated identity for all decisions and submissions on this instance. */
   subject: Subject;
-  /** 첫 실제 노출의 사용자군 속성. 개별 expose에서 덮어쓸 수 있다. */
+  /** Legacy exposure attributes. Individual calls can override these before collection strips them. */
   userAttributes?: Attributes;
-  /** false면 실험 선택·준비·노출을 생략한다. 골 수집은 유지한다. 기본 true. */
+  /** Defaults to true. False skips experiment selection, preparation and exposure while retaining goal submission. */
   experimentsEnabled?: boolean;
 }
 export type { VariantDefinition, DataDefinition } from './browser-types.js';
 import type { VariantDefinition, DataDefinition } from './browser-types.js';
-/** 실제 표시 시점의 노출 정보. 생략한 ID·시각은 SDK가 생성한다. */
+/** Exposure metadata at application time. Omitted IDs and timestamps are generated locally. */
 export interface ExposureInput {
   eventId?: string;
   occurredAt?: number;
-  /** 첫 노출의 관측 사용자군. 요청 기본값을 이 노출에서 덮어쓴다. */
+  /** Override the request's legacy user attributes for this exposure. Excluded from learning and reporting. */
   userAttributes?: Attributes;
-  /** 이 노출 사건에만 붙는 속성. arm 비교의 사용자군 필터와 별개다. */
+  /** Legacy event attributes. Collection strips them before queueing. */
   attributes?: Attributes;
 }
-/** 실제 적용한 뒤 expose를 호출한다. 한 핸들은 한 노출이며 재호출은 첫 결과(거절 포함)를 반환한다. */
+/** Call expose after application. Repeated calls return the first outcome, including refusal. */
 export interface VariantSelection<T> {
   value: T;
   /** Abandon an un-applied selection for a counted performance default. Never retries business effects. */
   useDefault(reason: import('./core/types.js').DefaultReason): Promise<VariantSelection<T>>;
-  /** null이면 미참여다. fallback이 control 화면과 같아도 control 노출이 아니다. */
+  /** Null indicates nonparticipation even when the fallback looks identical to control. */
   armId: string | null;
-  /** fallback에서는 null. assigned에서는 로컬 접수 결과이며 영속 저장 확인이 아니다. */
+  /** Returns null without an assignment or a local submission result for an assigned exposure. */
   expose(input?: ExposureInput): Submission | null;
 }
-/** 사용자 요청용 API. 관리·분석·명시적 준비·신원 전환에는 기존 createEye를 사용한다. */
+/** Request-facing API. Use createEye for administration, analytics, explicit preparation and identity transitions. */
 export interface EyeRequest {
-  /** 실제 노출 후 응답 쿠키 등에 저장할 실험별 토큰. 로컬 서명만 기다리며 서버 세션 저장 완료는 기다리지 않는다. */
+  /** Per-experiment tokens for response cookies after exposure. Awaits local signing independently of host session writes. */
   state(): Promise<Record<string, string>>;
   /** Persist separately from policy tokens. */
   defaultState(): Promise<Record<string, string>>;
-  /** 로컬 검증 후 지원하는 arm 값을 반환한다. 기본 maxWaitMs=0은 원격 조회를 기다리지 않고 양수이면 해당 예산만큼 준비를 기다린다.
-   * 유효한 정책 또는 명시적 defaultArm 권한을 사용하며 오류·미지원 arm·권한 없는 미준비는 fallback이다. 호출마다 새 노출 핸들을 만든다. */
+  /** Return a supported value. The default maxWaitMs of zero skips remote waits. A positive budget allows bounded preparation.
+   * Each call creates a new handle. Without a usable policy or authorized default the host value is unassigned. */
   variant<T>(definition: VariantDefinition<T>, options?: { maxWaitMs: number }): Promise<VariantSelection<T>>;
   /** Select remote data with a host-owned default and parser; no per-arm code mapping. */
   data<T>(definition: DataDefinition<T>, options?: { maxWaitMs: number }): Promise<VariantSelection<T>>;
   /** Confirm an anonymous request before recording an exposure. Does not reset an existing anonymous segment. */
   anonymous(input?: {eventId?: string; occurredAt?: number}): Submission;
-  /** 신원을 다시 전달하지 않는다. 접수 거절과 비동기 전송 실패 모두 onError로 보고한다. */
-  /** 사이트가 확정한 값. 재전송은 원래 eventId·occurredAt·subject·payload를 보존한다. */
+  /** Submit a confirmed goal for the request identity. Preserve ID, time, subject and payload on retries. Refusals and delivery failures reach onError. */
   goal(input: Omit<EventInput<GoalEvent>, 'subject'>): Submission;
 }
 
-/** 공통 요청 경계에서 한 번 생성한다. SDK 초기화·선택 실패는 fallback, 수집 실패는 Submission으로 반환하며 onError에 보고한다. */
+/** Create once at the request boundary. Initialization or selection failures use host defaults. Collection reports failures via Submission and onError. */
 export function createEyeRequest(options: EyeRequestOptions): EyeRequest {
   const subject = { ...options.subject };
   const userAttributes = options.userAttributes === undefined ? undefined : { ...options.userAttributes };

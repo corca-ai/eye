@@ -5,41 +5,41 @@ import { DEFAULT_POLICY_FRESH_MS } from './policy-timing.js';
 import type { VariantDefinition, DataDefinition } from './browser-types.js';
 import type { BrowserSnapshot, BrowserExposure, BrowserEventResult, BrowserState } from './browser-types.js';
 export type { BrowserSnapshot, BrowserExposure, BrowserEventResult, BrowserState } from './browser-types.js';
-/** 브라우저 전용 설정. 서버 secret·Worker 바인딩은 받지 않는다. */
+/** Browser-only settings. Keep server secrets and Worker bindings on the server. */
 export interface BrowserOptions {
-  /** 서버 snapshot과 일치하는 비밀이 아닌 인증 세대. 로그인·로그아웃·계정 변경마다 바꾼다. */
+  /** Non-secret authentication epoch matching the server snapshot. Rotate on every authentication change. */
   scope: string;
-  /** 같은 scope의 최신 서버 응답. 없으면 첫 뷰는 fallback을 쓰며 준비를 시작한다. */
+  /** Latest snapshot for this scope. Without usable state the first synchronous selection uses the host default and starts preparation. */
   initial?: BrowserSnapshot;
   /** Elapsed milliseconds since initial.serverNow was captured, including bootstrap/HTML transit. */
   initialAgeMs?: number;
-  /** 준비 POST 경로. 기본 /eye/prepare; 기본 전송은 same-origin 쿠키 인증을 사용한다. */
+  /** Preparation POST endpoint. Defaults to /eye/prepare with same-origin credentials. */
   prepareUrl?: string;
-  /** 노출 POST 경로. 기본 /eye/events. */
+  /** Exposure POST endpoint. Defaults to /eye/events. */
   eventsUrl?: string;
-  /** 기본 sessionStorage. 증표·표본 문맥만 저장하며 미전송 이벤트는 저장하지 않는다. */
+  /** Defaults to sessionStorage. Stores receipts and sample context only. Pending events stay in memory. */
   storage?: { getItem(key: string): string | null; setItem(key: string, value: string): void; removeItem(key: string): void };
-  /** 준비·전송 실패와 노출 거절·유실을 알린다. 콜백에서 던진 오류는 무시한다. */
+  /** Reports preparation failures, delivery errors and dropped exposures. Exceptions from this hook are ignored. */
   onError?: (error: unknown) => void;
-  /** 기본 HTTP 준비를 대체한다. 같은 scope의 snapshot을 반환하고 인증·timeout은 호스트가 처리한다. */
+  /** Override preparation. Return a snapshot for this scope and handle authentication and timeouts. */
   prepare?: (experiments: string[], states: Readonly<Record<string, BrowserState>>, defaultStates: Readonly<Record<string, BrowserState>>) => Promise<BrowserSnapshot>;
-  /** 기본 HTTP 전송을 대체한다. 각 eventId의 결과를 반환하며 전송 실패 시 reject해 재시도를 유도한다. 인증·timeout은 호스트 책임이다. */
+  /** Override delivery. Return one result per eventId or reject to request a retry. Handle authentication and timeouts. */
   send?: (events: BrowserExposure[]) => Promise<BrowserEventResult[]>;
 }
-/** 한 뷰·실험·placement에서 고정된 선택. 준비가 끝나도 현재 value는 바뀌지 않는다. */
+/** Selection fixed for a view, experiment and placement. Later preparation leaves the value unchanged. */
 export interface BrowserSelection<T> {
   readonly value: T;
   readonly armId: string | null;
-  /** 실제 표시 후 호출한다. true는 최초 로컬 접수 또는 이미 접수한 핸들이며 전달 성공은 아니다. 미접수 fallback·만료·폐기 핸들은 false. */
+  /** Call after display. True means locally accepted now or earlier. An unaccepted fallback, expired or disposed handle returns false. */
   expose(): boolean;
   /** Replace only before actual application; never executes or retries the value. */
   useDefault(reason: import('./core/types.js').DefaultReason): BrowserSelection<T>;
 }
-/** 실제 라우트·팝업 수명에 맞춘 선택 묶음. 컴포넌트 재렌더 동안 같은 뷰를 유지한다. */
+/** Keep one view for the lifetime of a route or dialog, including component rerenders. */
 export interface BrowserView {
-  /** 동기 선택. experimentId·placement별 첫 값을 고정하며 미준비면 fallback과 백그라운드 준비를 사용한다. placement 기본 default. */
+  /** Select synchronously and pin the first value per experiment and placement. Unprepared selections can start background preparation. Placement defaults to default. */
   variant<T>(definition: VariantDefinition<T>, placement?: string): BrowserSelection<T>;
-  /** 이 뷰의 추가 노출을 막는다. 이미 접수한 이벤트는 취소하지 않는다. */
+  /** Prevent further exposures from this view. Already queued events remain queued. */
   /** Explicitly allow bounded preparation before this occurrence freezes. */
   variantAsync<T>(definition: VariantDefinition<T>, options: { maxWaitMs: number }, placement?: string): Promise<BrowserSelection<T>>;
   /** Select data using the host default/parser and the same fixed occurrence as variant. */
@@ -48,20 +48,20 @@ export interface BrowserView {
   dataAsync<T>(definition: DataDefinition<T>, options: { maxWaitMs: number }, placement?: string): Promise<BrowserSelection<T>>;
   dispose(): void;
 }
-/** 브라우저 앱 수명 동안 재사용한다. 로그인 전환에는 setScope, 화면 전환에는 beginView를 사용한다. */
+/** Reuse throughout the browser session. Call setScope on authentication changes and beginView on navigation. */
 export interface EyeBrowser {
   /** Explicit preparation shares transport work, preserves state and never applies a variant. */
   prepare(experimentIds: readonly string[]): Promise<Record<string, 'assigned' | 'inactive' | 'unavailable'>>;
-  /** 인증 변경 완료 후 호출한다. 이전 선택·저장 문맥을 비우고 새 뷰를 요구하며 이미 접수한 이벤트의 신원은 유지한다. */
+  /** Call after authentication changes. Discard previous choices and start a new view. Queued events retain their original identity. */
   setScope(scope: string): void;
-  /** 새 화면 수명에 대한 뷰를 만든다. 이 호출 자체가 서버 준비나 노출을 발생시키지는 않는다. */
+  /** Create a view without preparing experiments or recording exposures. */
   beginView(): BrowserView;
-  /** 진행 중 전송과 큐를 제한된 재시도까지 처리한다. 실패는 onError로 보고하므로 resolve가 전체 전달 성공을 뜻하지 않는다. */
+  /** Drain queued and in-flight batches with bounded retries. Check onError for losses even when this resolves. */
   flush(): Promise<void>;
-  /** 타이머·향후 선택을 중단하고 미전송 큐를 비운다. 전송이 필요하면 먼저 flush한다. 진행 중 HTTP는 취소하지 않는다. */
+  /** Stop timers, disable selections and drop unsent events. Flush first if needed. In-flight HTTP continues. */
   dispose(): void;
 }
-/** 브라우저 전용의 프레임워크 독립 클라이언트. 선택은 동기이며 실제 표시 시 expose를 호출한다. */
+/** Framework-independent browser client. Call expose only once the chosen value is visible. */
 export function createEyeBrowser(options: BrowserOptions): EyeBrowser {
   let scope = options.scope, generation = 0, stopped = false;
   let ready = new Map<string, { choice: BrowserSnapshot['choices'][number]; received: number; receivedWall: number; serverNow: number; safetyMs: number }>();

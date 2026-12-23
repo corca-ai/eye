@@ -8,13 +8,13 @@ import { record, timestamp, id, subject as parseSubject, sampleId } from './core
 import type { Decision, Subject } from './core/types.js';
 import type { EyeService, PublishedPolicy, PreparedDecision } from './transport.js';
 
-/** 로컬 선택 결과의 진단. at은 Unix ms이며 실제 노출·학습 완료를 뜻하지 않는다. */
+/** Local decision diagnostics. The at field records decision time in Unix ms. Exposure and learning are separate. */
 export interface DecisionMetric {
   experimentId: string; outcome: 'assigned' | 'skipped' | 'no_active_arm';
   reason: 'fresh' | 'stale' | 'cold' | 'expired' | 'unprepared' | 'invalid_state' | 'inactive';
   authenticated: boolean; at: number;
 }
-/** 로컬 배정의 서명·신원별 토큰·공유 정책 캐시 설정. secret은 서버에만 둔다. */
+/** Server-only signing secret, per-identity tokens and shared policy cache. */
 export interface DecisionOptions {
   /** Host secret, at least 32 UTF-8 bytes; never send it to browsers. */
   secret: string;
@@ -24,17 +24,17 @@ export interface DecisionOptions {
   defaultTokens?: Readonly<Record<string, string>>;
   /** Persist a default context independently of normal decision tokens. */
   onDefaultPrepared?: (experimentId: string, token: string) => Promise<void> | void;
-  /** 실험 ID별 서명 토큰. 호스트 세션/쿠키에서 읽고 로그인·로그아웃·계정 변경 시 호스트가 비운다. */
+  /** Signed tokens by experiment. Read from host session or cookies and clear on authentication changes. */
   tokens?: Readonly<Record<string, string>>;
-  /** 서비스 바인딩별 모듈 범위 캐시. 생략하면 바인딩 객체 기준 내부 캐시를 사용한다. */
+  /** Module-level cache per service binding. Defaults to an internal cache keyed by the binding object. */
   cache?: DecisionCache;
-  /** 기본 900000ms(15분), 양의 정수. 생략 시 더 짧은 maxAgeMs를 지정하면 그 절반 이하(최소 1ms)로 줄인다. 마지막 성공한 정책 확인 후 이 시간이 지나면 백그라운드 재확인한다. */
+  /** Positive refresh interval since the last successful check, default 900000 ms. The implicit interval is capped at half maxAgeMs with a 1 ms minimum. */
   freshMs?: number;
-  /** 기본 21600000ms(6시간), freshMs 이상 정수. 발행 시각부터 이 나이를 넘으면 미참여한다. */
+  /** Maximum age from original publication in ms, default 21600000. Must be at least freshMs. */
   maxAgeMs?: number;
-  /** 로컬 결정마다 동기 호출. 미참여율 측정용이며 느린 I/O를 여기서 기다리지 않는다. */
+  /** Synchronous callback on each local decision. Measure participation without blocking on I/O. */
   onDecision?: (metric: DecisionMetric) => void;
-  /** 로컬 배정 또는 실제 노출로 상태가 바뀌면 서명 후 호출한다. 다음 요청이 읽을 서버 세션에 저장한다. 쿠키는 state()를 기다린 뒤 응답에 쓴다. */
+  /** Called after signing a changed assignment or observation. Persist to the host session. For response cookies await state() instead. */
   onPrepared?: (experimentId: string, token: string) => Promise<void> | void;
 }
 type CachedPolicy = { retryAt: number } & (
@@ -42,23 +42,23 @@ type CachedPolicy = { retryAt: number } & (
   | { kind: 'absent'; checkedAt: number }
   | { kind: 'ready'; checkedAt: number; policy: PublishedPolicy }
 );
-/** 정책과 미등록 실험 응답만 저장하는 isolate 캐시. capacity 기본 1000, 양의 정수. 호스트는 생성 후 decisions.cache에 전달하며 read/absent/checkedAt/begin/put은 SDK 내부 갱신용이다. */
+/** Isolate cache for policies and missing experiments. Capacity is a positive integer, default 1000. Pass to decisions.cache and leave updates to the SDK. */
 export class DecisionCache {
   private readonly entries = new Map<string, CachedPolicy>();
   constructor(private readonly capacity = 1000) { invariant(Number.isSafeInteger(capacity) && capacity > 0, 'invalid_input', 'Invalid policy cache capacity'); }
-  /** SDK 갱신용. 키에 저장된 정책을 읽으며 최신성을 보장하지 않는다. */
+  /** Internal cache lookup without freshness checks. */
   read(key: string): PublishedPolicy | undefined {
     const entry = this.entries.get(key);
     return entry?.kind === 'ready' ? entry.policy : undefined;
   }
-  /** SDK 갱신용. 마지막 확인에서 런타임이 등록되지 않은 실험이라고 답했으면 true. */
+  /** True when the last lookup found an unregistered experiment. */
   absent(key: string): boolean { return this.entries.get(key)?.kind === 'absent'; }
-  /** SDK 갱신용. 마지막 정책 확인 시각(Unix ms); 확인 이력이 없으면 undefined. */
+  /** Last successful check in Unix ms or undefined before the first check. */
   checkedAt(key: string): number | undefined {
     const entry = this.entries.get(key);
     return entry && entry.kind !== 'pending' ? entry.checkedAt : undefined;
   }
-  /** SDK 갱신용. 키별 조회 시작을 10초 간격으로 제한하며 허용되면 true. */
+  /** Allow a lookup start at most once per key per 10 seconds. */
   begin(key: string, now: number): boolean {
     if ((this.entries.get(key)?.retryAt ?? 0) > now) return false;
     const entry = this.entries.get(key);
@@ -67,7 +67,7 @@ export class DecisionCache {
     while (this.entries.size > this.capacity) this.entries.delete(this.entries.keys().next().value!);
     return true;
   }
-  /** SDK 갱신용. 더 오래된 sequence는 무시한다. null은 등록되지 않은 실험이며 순서를 비교할 수 없어 저장된 정책을 대체한다. 채택한 응답은 확인 시각을 기록한다. */
+  /** Ignore older sequences. A null result replaces the policy with a missing entry. Record check time for accepted results. */
   put(key: string, policy: PublishedPolicy | null, checkedAt = Date.now()): void {
     const old = this.read(key);
     if (policy === null) this.entries.set(key, { kind: 'absent', retryAt: 0, checkedAt });
