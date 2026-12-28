@@ -57,6 +57,58 @@ it('imports exact hours without filling gaps, rejects conflicting revisions atom
   await expect(Promise.resolve(db.measure([{ ...row, hour: at - 61 * 24 * hour }]))).rejects.toThrow();
 });
 
+it('reads aligned multi-day ranges by column and keeps missing periods and metrics distinct from zero', async () => {
+  const db = env.METRICS.getByName(crypto.randomUUID());
+  const day = 24 * hour;
+  const start = Math.floor(at / day) * day - 40 * day;
+  await db.measure([
+    { hour: start, revision: 1, values: { created: 2 }, levels: ['current'] },
+    { hour: start + 30 * day, revision: 2, values: { created: 0, current: 5 }, levels: ['current'] },
+    { hour: start + 30 * day + hour, revision: 3, values: { created: 4, current: 3 }, levels: ['current'] },
+  ]);
+  const to = start + 31 * day;
+  expect(await db.range({ resolution: 'hour', from: start, to })).toEqual({
+    keys: ['created', 'current'],
+    rows: [
+      { at: start, hours: 1, revision: 1, values: [2, null] },
+      { at: start + 30 * day, hours: 1, revision: 2, values: [0, 5] },
+      { at: start + 30 * day + hour, hours: 1, revision: 3, values: [4, 3] },
+    ],
+  });
+  expect(await db.range({ resolution: 'day', from: start, to })).toEqual({
+    keys: ['created', 'current'],
+    rows: [
+      { at: start, hours: 1, revision: null, values: [2, null] },
+      { at: start + 30 * day, hours: 2, revision: null, values: [4, 3] },
+    ],
+  });
+  for (const query of [
+    { resolution: 'hour' as const, from: to - 62 * day, to },
+    { resolution: 'day' as const, from: to - 1097 * day, to },
+    { resolution: 'day' as const, from: start + hour, to },
+  ])
+    await expect(Promise.resolve(db.range(query))).rejects.toThrow();
+});
+
+it('backfills only closed days and lets only wider coverage replace a stored summary', async () => {
+  const db = env.METRICS.getByName(crypto.randomUUID());
+  const day = 24 * hour;
+  const old = Math.floor(at / day) * day - 90 * day;
+  const partial = { day: old, hours: 9, values: { created: 3 } };
+  const full = { day: old, hours: 24, values: { created: 8 } };
+  expect(await db.importDays([partial])).toBe(1);
+  expect(await db.importDays([full])).toBe(1);
+  expect(await db.importDays([full, partial, { ...full, values: { created: 1 } }])).toBe(0);
+  expect((await db.range({ resolution: 'day', from: old, to: old + day })).rows).toEqual([
+    { at: old, hours: 24, revision: null, values: [8] },
+  ]);
+  // The second day is still open to measure(), so the whole batch is refused.
+  await expect(
+    Promise.resolve(db.importDays([{ ...full, day: old - day }, { ...full, day: old + 31 * day }])),
+  ).rejects.toThrow();
+  expect((await db.range({ resolution: 'day', from: old - day, to: old })).rows).toEqual([]);
+});
+
 it('isolates admission, reserves room for outcomes and exports only aggregate learning state', async () => {
   const db = env.SITES.getByName(crypto.randomUUID());
   expect(await db.reserveLearning(8000, 100, true)).toBe(true);

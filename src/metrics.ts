@@ -5,6 +5,24 @@ export interface Measurement {
   values: Record<string, number>;
   levels: string[];
 }
+/** One UTC day already summarized by its authority. `hours` counts the hours it covers. */
+export interface MetricDay {
+  day: number;
+  hours: number;
+  values: Record<string, number>;
+}
+export interface MetricRangeQuery {
+  resolution: 'hour' | 'day';
+  /** Inclusive start, aligned to the resolution in UTC. */
+  from: number;
+  /** Exclusive end, aligned to the resolution in UTC. */
+  to: number;
+}
+/** Names appear once. `values` follow `keys`, and a metric missing from a row is null. */
+export interface MetricRange {
+  keys: string[];
+  rows: { at: number; hours: number; revision: number | null; values: (number | null)[] }[];
+}
 export interface Observation {
   signal: string;
   unit: string;
@@ -71,6 +89,10 @@ export interface MetricsService {
   metricStatus(): Promise<MetricStatus>;
   metricExport(snapshot: string | null, cursor: number): Promise<ExportPage>;
   metricHours(from: number, to: number): Promise<Measurement[]>;
+  /** Up to 61 days of hours or 1,096 daily summaries. Missing periods have no row. */
+  metricRange(query: MetricRangeQuery): Promise<MetricRange>;
+  /** Backfill 1–100 days that `measure` no longer accepts. Only wider hour coverage replaces a stored day. */
+  importDays(days: MetricDay[]): Promise<number>;
 }
 
 /** One in-memory accumulator per tab. No interval, durable receipts or per-input fetch. */
