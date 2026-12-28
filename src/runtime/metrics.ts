@@ -1,7 +1,16 @@
 import { frequency, sampleDay, validateRules, type DaySample } from '../analytics/rolling.js';
 import type { FrequencyRule } from '../metrics.js';
 import { invariant } from '../core/errors.js';
-import type { Measurement, MetricBatch, MetricStatus, ExportPage, Observation } from '../metrics.js';
+import type {
+  Measurement,
+  MetricBatch,
+  MetricDay,
+  MetricRange,
+  MetricRangeQuery,
+  MetricStatus,
+  ExportPage,
+  Observation,
+} from '../metrics.js';
 import { dailyMeasurements } from '../metrics.js';
 import { StoredObject } from './base.js';
 
@@ -67,6 +76,17 @@ function validate(event: Observation) {
       (Number.isSafeInteger(event.count) && event.count > 0 && event.count <= 65535),
   );
 }
+/** Sorted entries, so equal inputs always serialize identically. */
+function metricValues(input: Record<string, number>) {
+  const values = Object.entries(input);
+  valid(
+    values.length <= 256 &&
+      values.every(
+        ([key, n]) => code.test(key) && Number.isFinite(n) && Math.abs(n) <= Number.MAX_SAFE_INTEGER,
+      ),
+  );
+  return Object.fromEntries(values.sort(([a], [b]) => a.localeCompare(b)));
+}
 function measurement(row: Measurement, now: number) {
   valid(
     Number.isSafeInteger(row.hour) &&
@@ -80,18 +100,11 @@ function measurement(row: Measurement, now: number) {
       row.levels.length <= 256 &&
       row.levels.every((k) => typeof k === 'string' && code.test(k)),
   );
-  const values = Object.entries(row.values);
-  valid(
-    values.length <= 256 &&
-      values.every(
-        ([key, n]) => code.test(key) && Number.isFinite(n) && Math.abs(n) <= Number.MAX_SAFE_INTEGER,
-      ),
-  );
   return JSON.stringify({
     hour: row.hour,
     revision: row.revision,
     levels: [...new Set(row.levels)].sort(),
-    values: Object.fromEntries(values.sort(([a], [b]) => a.localeCompare(b))),
+    values: metricValues(row.values),
   });
 }
 
@@ -237,6 +250,66 @@ export class MetricStore extends StoredObject {
     });
     if (changed) await this.wake();
     return changed;
+  }
+  /** Days still open to `measure` stay derived from their hours, so the two writers never compete. */
+  async importDays(days: MetricDay[]) {
+    const now = Date.now();
+    valid(Array.isArray(days) && days.length > 0 && days.length <= 100);
+    const changed = this.atomic(() => {
+      this.init();
+      let changes = 0;
+      for (const { day, hours, values } of days) {
+        valid(
+          Number.isSafeInteger(day) &&
+            day % DAY === 0 &&
+            day > now - 1096 * DAY &&
+            day + DAY <= floor(now, HOUR) - 60 * DAY,
+        );
+        valid(Number.isSafeInteger(hours) && hours >= 1 && hours <= 24);
+        const data = JSON.stringify({ day, hours, values: metricValues(values) });
+        const old = this.get('daily', String(day));
+        if (old && (JSON.parse(old) as MetricDay).hours >= hours) continue;
+        this.set('daily', String(day), day + 1096 * DAY, data);
+        changes++;
+      }
+      return changes;
+    });
+    if (changed) await this.wake();
+    return changed;
+  }
+  range({ resolution, from, to }: MetricRangeQuery): MetricRange {
+    this.init();
+    valid(resolution === 'hour' || resolution === 'day');
+    const step = resolution === 'hour' ? HOUR : DAY;
+    valid(
+      [from, to].every((at) => Number.isSafeInteger(at) && at > 1e12 && at < 1e13 && at % step === 0) &&
+        to > from &&
+        to - from <= (resolution === 'hour' ? 61 : 1096) * DAY,
+    );
+    const columns = new Map<string, number>();
+    const rows: MetricRange['rows'] = [];
+    for (const { data } of this.sql.exec<{ data: string }>(
+      'SELECT data FROM records WHERE kind=? AND key>=? AND key<? ORDER BY key',
+      resolution === 'hour' ? 'hourly' : 'daily',
+      String(from),
+      String(to),
+    )) {
+      const row = JSON.parse(data) as Measurement | MetricDay;
+      const values: (number | null)[] = [];
+      for (const [key, value] of Object.entries(row.values)) {
+        if (!columns.has(key)) columns.set(key, columns.size);
+        values[columns.get(key)!] = value;
+      }
+      rows.push(
+        'day' in row
+          ? { at: row.day, hours: row.hours, revision: null, values }
+          : { at: row.hour, hours: 1, revision: row.revision, values },
+      );
+    }
+    // Later rows can introduce columns, so earlier rows are filled last.
+    const keys = [...columns.keys()];
+    for (const row of rows) row.values = keys.map((_, i) => row.values[i] ?? null);
+    return { keys, rows };
   }
   hours(from: number, to: number): Measurement[] {
     this.init();

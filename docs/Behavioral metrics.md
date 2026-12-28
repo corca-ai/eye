@@ -30,4 +30,8 @@ Set `start: true` only on explicit eligibility observations. Supply `source: 'un
 
 [measure](../src/runtime/metrics.ts#MetricStore.measure) accepts 1–24 completed UTC hours per request. A newer revision replaces the whole hour. Identical retries are idempotent, older revisions are ignored and conflicting values at the same revision fail. List levels explicitly. [Daily aggregation](../src/metrics.ts#dailyMeasurements) takes the latest observed level and sums flows. Missing keys stay absent.
 
+[metricRange](../src/metrics.ts#MetricsService.metricRange) reads up to 61 days of hours or 1,096 daily summaries in one call. Metric names appear once and each row lists values in that order. A missing metric is null and a missing period has no row. Daily rows report how many hours they cover.
+
+[importDays](../src/metrics.ts#MetricsService.importDays) backfills days that have left the measurement window. A stored day changes only when the import covers more hours. Compare the stored summary with the source after importing.
+
 `metricHours(from, to)` reads up to 24 hours at once. Hourly records expire 60 days after their UTC day ends. Daily summaries expire 1,096 days after that day starts. Check these periods against the host retention policy.
