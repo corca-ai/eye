@@ -8,6 +8,8 @@ import type {
   MetricRange,
   MetricRangeQuery,
   MetricStatus,
+  MetricTrends,
+  TrendQuery,
   ExportPage,
   Observation,
 } from '../metrics.js';
@@ -17,6 +19,9 @@ import { StoredObject } from './base.js';
 const HOUR = 3600000,
   DAY = 24 * HOUR,
   WEEK = DAY * 7;
+/** Daily summaries, whether measured by the host or observed here. */
+const DAILY = 1096 * DAY;
+const TRENDS = 50000;
 const SERIES = 204000,
   K = 512,
   LIMIT = 20000;
@@ -111,7 +116,20 @@ function measurement(row: Measurement, now: number) {
 /** One separate SQLite instance per installation. All transactions are synchronous. */
 export class MetricStore extends StoredObject {
   private init() {
-    if (this.kv.get('initialized')) return;
+    if (!this.kv.get('initialized')) this.create();
+    // Installations older than this table start from the hours they still hold.
+    if (this.kv.get('trends')) return;
+    this.sql.exec(`
+      CREATE TABLE trends (day INTEGER, signal TEXT, unit TEXT, dimension TEXT, count INTEGER, total REAL,
+        PRIMARY KEY(day,signal,unit,dimension)) WITHOUT ROWID;
+      INSERT INTO trends SELECT hour-hour%${DAY}, signal, unit, dimension, sum(count), sum(total) FROM (
+        SELECT data->>'hour' hour, data->>'signal' signal, data->>'unit' unit, data->>'dimension' dimension,
+          data->>'count' count, data->>'total' total FROM records WHERE kind='series'
+      ) WHERE unit<>'exposure' GROUP BY 1,2,3,4;
+    `);
+    this.kv.put('trends', true);
+  }
+  private create() {
     this.sql.exec(`
       CREATE TABLE records (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, key TEXT, expires INTEGER, data TEXT, UNIQUE(kind,key));
       CREATE INDEX expiry ON records(expires);
@@ -198,6 +216,8 @@ export class MetricStore extends StoredObject {
         }
         this.kv.put('state', c);
         this.sql.exec('DELETE FROM samples WHERE day<?', now - 29 * DAY);
+        this.init();
+        this.sql.exec('DELETE FROM trends WHERE day<=?', now - DAILY);
         this.sql.exec(
           'DELETE FROM receipts WHERE key IN (SELECT key FROM receipts WHERE expires<=? LIMIT 2000)',
           now,
@@ -207,7 +227,7 @@ export class MetricStore extends StoredObject {
       });
       const next = this.sql
         .exec<{ at: number | null }>(
-          'SELECT min(expires) at FROM (SELECT min(expires) expires FROM records UNION ALL SELECT min(expires) FROM receipts UNION ALL SELECT min(day)+2505600000 FROM samples)',
+          'SELECT min(expires) at FROM (SELECT min(expires) expires FROM records UNION ALL SELECT min(expires) FROM receipts UNION ALL SELECT min(day)+2505600000 FROM samples UNION ALL SELECT min(day)+94694400000 FROM trends)',
         )
         .one().at;
       const expires = this.kv.get<Snapshot>('snapshot')?.expires;
@@ -310,6 +330,47 @@ export class MetricStore extends StoredObject {
     const keys = [...columns.keys()];
     for (const row of rows) row.values = keys.map((_, i) => row.values[i] ?? null);
     return { keys, rows };
+  }
+  trends({ from, to, signals }: TrendQuery): MetricTrends {
+    this.atomic(() => this.init());
+    valid(
+      [from, to].every((at) => Number.isSafeInteger(at) && at > 1e12 && at < 1e13 && at % DAY === 0) &&
+        to > from &&
+        to - from <= DAILY,
+    );
+    valid(
+      Array.isArray(signals) &&
+        signals.length > 0 &&
+        signals.length <= 32 &&
+        signals.every((signal) => typeof signal === 'string' && code.test(signal)),
+    );
+    const series: MetricTrends['series'] = [];
+    let size = 0;
+    for (const { signal, unit, dimension, ...point } of this.sql.exec<{
+      signal: string;
+      unit: string;
+      dimension: string;
+      day: number;
+      count: number;
+      total: number;
+    }>(
+      `SELECT signal,unit,dimension,day,count,total FROM trends
+       WHERE day>=? AND day<? AND signal IN (SELECT value FROM json_each(?))
+       ORDER BY signal,unit,dimension,day LIMIT ${TRENDS + 1}`,
+      from,
+      to,
+      JSON.stringify(signals),
+    )) {
+      invariant(++size <= TRENDS, 'unavailable', 'Trend query exceeds its row limit');
+      const last = series.at(-1);
+      if (last?.signal === signal && last.unit === unit && last.dimension === dimension)
+        last.points.push(point);
+      else series.push({ signal, unit, dimension, points: [point] });
+    }
+    return {
+      since: this.sql.exec<{ day: number | null }>('SELECT min(day) day FROM trends').one().day,
+      series,
+    };
   }
   hours(from: number, to: number): Measurement[] {
     this.init();
@@ -436,6 +497,7 @@ export class MetricStore extends StoredObject {
         return false;
       c.used += input.events.length;
       const pending = new Map<string, Summary>();
+      const trends = new Map<string, { count: number; total: number }>();
       const plans = this.kv.get<Plan[]>('rules') ?? [];
       const samples = new Map<string, { metric: string; day: number; sample: DaySample; dirty: boolean }>();
       const groups = new Map<string, Observation[]>();
@@ -500,6 +562,12 @@ export class MetricStore extends StoredObject {
         row.bins[bin] = row.bins[bin]! + count;
         row.count += count;
         row.total += value * count;
+        // Experiments keep their own history, and each policy revision is a new dimension.
+        if (unit !== 'exposure') {
+          const id = JSON.stringify([floor(at, DAY), signal, unit, dimension]);
+          const trend = trends.get(id) ?? { count: 0, total: 0 };
+          trends.set(id, { count: trend.count + count, total: trend.total + value * count });
+        }
         c.accepted++;
       }
       for (const [rank, items] of groups) this.feature(items, rank, now, c);
@@ -507,6 +575,13 @@ export class MetricStore extends StoredObject {
         if (dirty)
           this.sql.exec('INSERT OR REPLACE INTO samples VALUES(?,?,?)', metric, day, JSON.stringify(sample));
       for (const [key, row] of pending) this.set('series', key, row.hour + 60 * DAY, JSON.stringify(row));
+      for (const [id, { count, total }] of trends)
+        this.sql.exec(
+          'INSERT INTO trends VALUES(?,?,?,?,?,?) ON CONFLICT DO UPDATE SET count=count+excluded.count, total=total+excluded.total',
+          ...(JSON.parse(id) as [number, string, string, string]),
+          count,
+          total,
+        );
       c.updated = now;
       this.kv.put('state', c);
       return !full;

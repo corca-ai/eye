@@ -109,6 +109,54 @@ it('backfills only closed days and lets only wider coverage replace a stored sum
   expect((await db.range({ resolution: 'day', from: old - day, to: old })).rows).toEqual([]);
 });
 
+it('keeps daily trends past hourly expiry and builds them once for older installations', async () => {
+  const db = env.METRICS.getByName(crypto.randomUUID());
+  const day = 24 * hour;
+  const today = Math.floor(Date.now() / day) * day;
+  const visit = { ...sample, dimension: 'external' };
+  const events = [
+    { ...visit, count: 2, receivedAt: today - 3 * day },
+    { ...visit, value: 5, receivedAt: today - 3 * day + hour },
+    { ...visit, receivedAt: today - day },
+    { ...sample, unit: 'exposure', receivedAt: today - day },
+    { ...sample, signal: 'ignored', receivedAt: today - 5 * day },
+  ];
+  await db.observe({ id: 'one', events });
+  const query = { from: today - 4 * day, to: today, signals: ['visit'] };
+  const expected = {
+    since: today - 5 * day,
+    series: [
+      {
+        signal: 'visit',
+        unit: 'visitor',
+        dimension: 'external',
+        points: [
+          { day: today - 3 * day, count: 3, total: 7 },
+          { day: today - day, count: 1, total: 1 },
+        ],
+      },
+    ],
+  };
+  expect(await db.trends(query)).toEqual(expected);
+  await runInDurableObject(db, (_actor, state) => {
+    state.storage.sql.exec('DROP TABLE trends');
+    state.storage.kv.delete('trends');
+  });
+  expect(await db.trends(query)).toEqual(expected);
+  await runInDurableObject(db, async (actor, state) => {
+    state.storage.sql.exec('UPDATE records SET expires=1');
+    state.storage.sql.exec('UPDATE trends SET day=day-? WHERE signal=?', 1096 * day, 'ignored');
+    await actor.alarm();
+  });
+  expect(await db.trends(query)).toEqual({ ...expected, since: today - 3 * day });
+  for (const bad of [
+    { ...query, from: query.from + hour },
+    { ...query, from: today - 1097 * day },
+    { ...query, signals: [] },
+  ])
+    await expect(Promise.resolve(db.trends(bad))).rejects.toThrow();
+});
+
 it('isolates admission, reserves room for outcomes and exports only aggregate learning state', async () => {
   const db = env.SITES.getByName(crypto.randomUUID());
   expect(await db.reserveLearning(8000, 100, true)).toBe(true);
