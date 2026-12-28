@@ -1,4 +1,4 @@
-import type { Measurement, MetricBatch, MetricDay, MetricRangeQuery, Observation } from '../metrics.js';
+import type { Measurement, MetricBatch, MetricDay, MetricRangeQuery, TrendQuery, Observation } from '../metrics.js';
 import type { ArmInput } from '../core/types.js';
 import type { SummariesAPI } from '../analytics/summaries.js';
 import { compareEvents } from '../core/attribution.js';
@@ -154,6 +154,7 @@ export class EyeWorker extends WorkerEntrypoint<Env> implements EyeService {
   metricStatus() { return this.metrics().status(); }
   metricHours(from: number, to: number) { return this.metrics().hours(from, to); }
   metricRange(query: MetricRangeQuery) { return this.metrics().range(query); }
+  metricTrends(query: TrendQuery) { return this.metrics().trends(query); }
   importDays(days: MetricDay[]) { return this.metrics().importDays(days); }
   metricExport(id: string|null, cursor: number) { return this.metrics().page(id, cursor); }
   private metrics() { return this.env.METRICS.getByName(this.installationId); }

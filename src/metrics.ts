@@ -23,6 +23,25 @@ export interface MetricRange {
   keys: string[];
   rows: { at: number; hours: number; revision: number | null; values: (number | null)[] }[];
 }
+export interface TrendQuery {
+  /** Inclusive first UTC day. */
+  from: number;
+  /** Exclusive end, aligned to a UTC day. */
+  to: number;
+  /** 1–32 signal names. */
+  signals: string[];
+}
+export interface MetricTrends {
+  /** First UTC day with any collected observation. Earlier days are unknown, not zero. */
+  since: number | null;
+  series: {
+    signal: string;
+    unit: string;
+    dimension: string;
+    /** Days without an observation are absent. */
+    points: { day: number; count: number; total: number }[];
+  }[];
+}
 export interface Observation {
   signal: string;
   unit: string;
@@ -91,6 +110,8 @@ export interface MetricsService {
   metricHours(from: number, to: number): Promise<Measurement[]>;
   /** Up to 61 days of hours or 1,096 daily summaries. Missing periods have no row. */
   metricRange(query: MetricRangeQuery): Promise<MetricRange>;
+  /** Daily counts and value sums of observed signals for up to 1,096 days, without experiment exposures. */
+  metricTrends(query: TrendQuery): Promise<MetricTrends>;
   /** Backfill 1–100 days that `measure` no longer accepts. Only wider hour coverage replaces a stored day. */
   importDays(days: MetricDay[]): Promise<number>;
 }

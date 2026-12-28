@@ -34,4 +34,10 @@ Set `start: true` only on explicit eligibility observations. Supply `source: 'un
 
 [importDays](../src/metrics.ts#MetricsService.importDays) backfills days that have left the measurement window. A stored day changes only when the import covers more hours. Compare the stored summary with the source after importing.
 
+## Daily trends
+
+[metricTrends](../src/metrics.ts#MetricsService.metricTrends) reads observed signals as daily counts and value sums per unit and dimension, for up to 32 signals and 1,096 UTC days. Every admitted observation updates its hourly series and its day together, so trends outlive the 60-day hourly series. Experiment exposures are left out because experiments keep their own history. `since` is the first collected day: earlier days are unknown and a missing later day had no observation. A query over 50,000 rows fails instead of returning part of the answer. Trends are not part of the metric export.
+
+## Reading hours
+
 `metricHours(from, to)` reads up to 24 hours at once. Hourly records expire 60 days after their UTC day ends. Daily summaries expire 1,096 days after that day starts. Check these periods against the host retention policy.
