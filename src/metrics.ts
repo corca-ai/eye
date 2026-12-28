@@ -42,6 +42,15 @@ export interface MetricTrends {
     points: { day: number; count: number; total: number }[];
   }[];
 }
+export interface OutcomeQuery extends TrendQuery {
+  unit: string;
+}
+/** How many sampled subjects from each source reached a signal, by the day they started. */
+export interface MetricOutcomes {
+  /** First day with a sampled start. Earlier days are unknown, not zero. */
+  since: number | null;
+  series: { source: string; signal: string; points: { day: number; count: number }[] }[];
+}
 export interface Observation {
   signal: string;
   unit: string;
@@ -112,6 +121,8 @@ export interface MetricsService {
   metricRange(query: MetricRangeQuery): Promise<MetricRange>;
   /** Daily counts and value sums of observed signals for up to 1,096 days, without experiment exposures. */
   metricTrends(query: TrendQuery): Promise<MetricTrends>;
+  /** Sampled subjects per source that reached each signal within 28 days of starting. */
+  metricOutcomes(query: OutcomeQuery): Promise<MetricOutcomes>;
   /** Backfill 1–100 days that `measure` no longer accepts. Only wider hour coverage replaces a stored day. */
   importDays(days: MetricDay[]): Promise<number>;
 }

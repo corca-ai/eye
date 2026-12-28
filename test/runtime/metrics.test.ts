@@ -157,6 +157,63 @@ it('keeps daily trends past hourly expiry and builds them once for older install
     await expect(Promise.resolve(db.trends(bad))).rejects.toThrow();
 });
 
+it('counts each sampled subject once per outcome by source and start day', async () => {
+  const db = env.METRICS.getByName(crypto.randomUUID());
+  const day = 24 * hour;
+  const today = Math.floor(Date.now() / day) * day;
+  const account = (subject: string, signal: string) => ({ unit: 'subject', subject, signal });
+  const start = (subject: string, source: string) => ({ ...account(subject, 'joined'), source, start: true });
+  await db.observe({
+    id: 'one',
+    events: [start('a', 'example.org'), start('b', 'example.org'), start('c', 'unknown')],
+  });
+  // Heavy use fills the weekly counters before the outcome that matters arrives.
+  const busy = Array.from({ length: 70 }, (_, i) => account('a', 'use' + i));
+  await db.observe({ id: 'two', events: [...busy, account('stranger', 'paid')] });
+  await db.observe({ id: 'three', events: [account('a', 'paid'), account('a', 'paid'), account('c', 'paid')] });
+  await db.observe({ id: 'four', events: [account('a', 'paid')] });
+  const query = { unit: 'subject', from: today, to: today + day, signals: ['joined', 'paid'] };
+  const row = (source: string, signal: string, count: number) => ({
+    source,
+    signal,
+    points: [{ day: today, count }],
+  });
+  const expected = {
+    since: today,
+    series: [
+      row('example.org', 'joined', 2),
+      row('example.org', 'paid', 1),
+      row('unknown', 'joined', 1),
+      row('unknown', 'paid', 1),
+    ],
+  };
+  expect(await db.outcomes(query)).toEqual(expected);
+  await runInDurableObject(db, (_actor, state) => {
+    state.storage.sql.exec(
+      "UPDATE records SET data=json_set(data,'$.day',?) WHERE kind='features'",
+      today - 28 * day,
+    );
+  });
+  await db.observe({ id: 'late', events: [account('b', 'paid')] });
+  expect(await db.outcomes(query)).toEqual(expected);
+  const samples = (await db.page(null, 0)).rows.filter((r) => r.table === 'features');
+  expect(samples).toHaveLength(3);
+  expect(samples.some((r) => /"(day|reached)"/.test(r.data))).toBe(false);
+});
+
+it('takes back the outcomes of samples evicted from a full week', async () => {
+  const db = env.METRICS.getByName(crypto.randomUUID());
+  const day = 24 * hour;
+  const today = Math.floor(Date.now() / day) * day;
+  for (let batch = 0; batch < 7; batch++)
+    await db.observe({
+      id: 'batch' + batch,
+      events: Array.from({ length: 100 }, (_, i) => ({ ...sample, subject: batch + ':' + i, source: 'link' })),
+    });
+  const { series } = await db.outcomes({ unit: 'visitor', from: today, to: today + day, signals: ['visit'] });
+  expect(series).toEqual([{ source: 'link', signal: 'visit', points: [{ day: today, count: 512 }] }]);
+});
+
 it('isolates admission, reserves room for outcomes and exports only aggregate learning state', async () => {
   const db = env.SITES.getByName(crypto.randomUUID());
   expect(await db.reserveLearning(8000, 100, true)).toBe(true);

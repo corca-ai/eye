@@ -5,10 +5,12 @@ import type {
   Measurement,
   MetricBatch,
   MetricDay,
+  MetricOutcomes,
   MetricRange,
   MetricRangeQuery,
   MetricStatus,
   MetricTrends,
+  OutcomeQuery,
   TrendQuery,
   ExportPage,
   Observation,
@@ -22,6 +24,8 @@ const HOUR = 3600000,
 /** Daily summaries, whether measured by the host or observed here. */
 const DAILY = 1096 * DAY;
 const TRENDS = 50000;
+/** Every subject is followed equally long, so sources stay comparable. */
+const FOLLOWED = 28 * DAY;
 const SERIES = 204000,
   K = 512,
   LIMIT = 20000;
@@ -54,6 +58,9 @@ type Feature = {
   source: string;
   counts: Record<string, number>;
   truncated: boolean;
+  /** Starting day and distinct signals, kept only while the subject is followed. */
+  day?: number;
+  reached?: string[];
 };
 type Snapshot = { id: string; at: number; expires: number; changes: number; boundary: number };
 const MAX_CHANGES = 4096;
@@ -79,6 +86,24 @@ function validate(event: Observation) {
   valid(
     event.count === undefined ||
       (Number.isSafeInteger(event.count) && event.count > 0 && event.count <= 65535),
+  );
+}
+/** Closed and exported samples stay at week resolution. */
+function weekly(data: string) {
+  const { day: _day, reached: _reached, ...row } = JSON.parse(data) as Feature;
+  return JSON.stringify(row);
+}
+function validateTrend({ from, to, signals }: TrendQuery) {
+  valid(
+    [from, to].every((at) => Number.isSafeInteger(at) && at > 1e12 && at < 1e13 && at % DAY === 0) &&
+      to > from &&
+      to - from <= DAILY,
+  );
+  valid(
+    Array.isArray(signals) &&
+      signals.length > 0 &&
+      signals.length <= 32 &&
+      signals.every((signal) => typeof signal === 'string' && code.test(signal)),
   );
 }
 /** Sorted entries, so equal inputs always serialize identically. */
@@ -117,6 +142,11 @@ function measurement(row: Measurement, now: number) {
 export class MetricStore extends StoredObject {
   private init() {
     if (!this.kv.get('initialized')) this.create();
+    if (!this.kv.get('outcomes')) {
+      this.sql.exec(`CREATE TABLE outcomes (day INTEGER, unit TEXT, source TEXT, signal TEXT, count INTEGER,
+        PRIMARY KEY(day,unit,source,signal)) WITHOUT ROWID`);
+      this.kv.put('outcomes', true);
+    }
     // Installations older than this table start from the hours they still hold.
     if (this.kv.get('trends')) return;
     this.sql.exec(`
@@ -209,7 +239,12 @@ export class MetricStore extends StoredObject {
           if (row.kind === 'closed') c.features--;
           if (row.kind === 'features') {
             const data = this.get('features', row.key)!;
-            this.set('closed', crypto.randomUUID(), (JSON.parse(data) as Feature).week + 8 * WEEK, data);
+            this.set(
+              'closed',
+              crypto.randomUUID(),
+              (JSON.parse(data) as Feature).week + 8 * WEEK,
+              weekly(data),
+            );
           }
           this.preserve(row.kind, row.key);
           this.sql.exec('DELETE FROM records WHERE kind=? AND key=?', row.kind, row.key);
@@ -218,6 +253,7 @@ export class MetricStore extends StoredObject {
         this.sql.exec('DELETE FROM samples WHERE day<?', now - 29 * DAY);
         this.init();
         this.sql.exec('DELETE FROM trends WHERE day<=?', now - DAILY);
+        this.sql.exec('DELETE FROM outcomes WHERE day<=?', now - DAILY);
         this.sql.exec(
           'DELETE FROM receipts WHERE key IN (SELECT key FROM receipts WHERE expires<=? LIMIT 2000)',
           now,
@@ -227,7 +263,7 @@ export class MetricStore extends StoredObject {
       });
       const next = this.sql
         .exec<{ at: number | null }>(
-          'SELECT min(expires) at FROM (SELECT min(expires) expires FROM records UNION ALL SELECT min(expires) FROM receipts UNION ALL SELECT min(day)+2505600000 FROM samples UNION ALL SELECT min(day)+94694400000 FROM trends)',
+          'SELECT min(expires) at FROM (SELECT min(expires) expires FROM records UNION ALL SELECT min(expires) FROM receipts UNION ALL SELECT min(day)+2505600000 FROM samples UNION ALL SELECT min(day)+94694400000 FROM trends UNION ALL SELECT min(day)+94694400000 FROM outcomes)',
         )
         .one().at;
       const expires = this.kv.get<Snapshot>('snapshot')?.expires;
@@ -333,17 +369,7 @@ export class MetricStore extends StoredObject {
   }
   trends({ from, to, signals }: TrendQuery): MetricTrends {
     this.atomic(() => this.init());
-    valid(
-      [from, to].every((at) => Number.isSafeInteger(at) && at > 1e12 && at < 1e13 && at % DAY === 0) &&
-        to > from &&
-        to - from <= DAILY,
-    );
-    valid(
-      Array.isArray(signals) &&
-        signals.length > 0 &&
-        signals.length <= 32 &&
-        signals.every((signal) => typeof signal === 'string' && code.test(signal)),
-    );
+    validateTrend({ from, to, signals });
     const series: MetricTrends['series'] = [];
     let size = 0;
     for (const { signal, unit, dimension, ...point } of this.sql.exec<{
@@ -369,6 +395,38 @@ export class MetricStore extends StoredObject {
     }
     return {
       since: this.sql.exec<{ day: number | null }>('SELECT min(day) day FROM trends').one().day,
+      series,
+    };
+  }
+  outcomes({ unit, from, to, signals }: OutcomeQuery): MetricOutcomes {
+    this.atomic(() => this.init());
+    validateTrend({ from, to, signals });
+    valid(typeof unit === 'string' && code.test(unit));
+    const series: MetricOutcomes['series'] = [];
+    let size = 0;
+    for (const { source, signal, ...point } of this.sql.exec<{
+      source: string;
+      signal: string;
+      day: number;
+      count: number;
+    }>(
+      `SELECT source,signal,day,count FROM outcomes
+       WHERE day>=? AND day<? AND unit=? AND signal IN (SELECT value FROM json_each(?))
+       ORDER BY source,signal,day LIMIT ${TRENDS + 1}`,
+      from,
+      to,
+      unit,
+      JSON.stringify(signals),
+    )) {
+      invariant(++size <= TRENDS, 'unavailable', 'Outcome query exceeds its row limit');
+      const last = series.at(-1);
+      if (last?.source === source && last.signal === signal) last.points.push(point);
+      else series.push({ source, signal, points: [point] });
+    }
+    return {
+      since: this.sql
+        .exec<{ day: number | null }>('SELECT min(day) day FROM outcomes WHERE unit=?', unit)
+        .one().day,
       series,
     };
   }
@@ -589,6 +647,21 @@ export class MetricStore extends StoredObject {
     if (result || this.kv.get<number>('alarmAt') === undefined) await this.wake();
     return result;
   }
+  /** An evicted sample takes its counts back, so the table describes retained samples only. */
+  private reach({ unit, day, source }: Feature, signals: string[], step: 1 | -1) {
+    if (day === undefined || !source) return;
+    for (const signal of signals)
+      this.sql.exec(
+        'INSERT INTO outcomes VALUES(?,?,?,?,?) ON CONFLICT DO UPDATE SET count=count+excluded.count',
+        day,
+        unit,
+        source,
+        signal,
+        step,
+      );
+    if (step < 0)
+      this.sql.exec('DELETE FROM outcomes WHERE day=? AND unit=? AND source=? AND count<=0', day, unit, source);
+  }
   private feature(items: Observation[], rank: string, now: number, c: Counters) {
     const e = items.find((item) => item.start) ?? items[0]!;
     const week = floor(now, WEEK);
@@ -611,13 +684,23 @@ export class MetricStore extends StoredObject {
       if (cohort.size < K || rank < cohort.max) {
         if (cohort.size === K) {
           const evicted = e.unit + ':' + cohort.max;
+          const lost = JSON.parse(this.get('features', evicted) ?? '{}') as Feature;
+          this.reach(lost, lost.reached ?? [], -1);
           this.preserve('features', evicted);
           this.sql.exec("DELETE FROM records WHERE kind='features' AND key=?", evicted);
         } else {
           cohort.size++;
           c.features++;
         }
-        row = { unit: e.unit, week, source: '', counts: {}, truncated: false };
+        row = {
+          unit: e.unit,
+          week,
+          source: '',
+          counts: {},
+          truncated: false,
+          day: floor(now, DAY),
+          reached: [],
+        };
         if (cohort.n > K) {
           const largest = this.sql
             .exec<{ key: string }>(
@@ -633,7 +716,11 @@ export class MetricStore extends StoredObject {
       this.set('cohorts', group, expires, JSON.stringify({ ...cohort, week, unit: e.unit }));
     }
     if (!row) return;
+    const known = row.source ? (row.reached?.length ?? 0) : 0;
+    const followed = row.day !== undefined && now < row.day + FOLLOWED;
     for (const e of items) {
+      if (followed && row.reached && row.reached.length < 256 && !row.reached.includes(e.signal))
+        row.reached.push(e.signal);
       if (!row.source && e.source) row.source = e.source;
       const field = Math.floor((now - row.week) / WEEK) + ':' + e.signal;
       if (Object.hasOwn(row.counts, field) || Object.keys(row.counts).length < 64) {
@@ -642,6 +729,7 @@ export class MetricStore extends StoredObject {
         if (n > 65535) row.truncated = true;
       } else row.truncated = true;
     }
+    if (row.reached) this.reach(row, row.reached.slice(known), 1);
     this.set('features', key, row.week + 5 * WEEK, JSON.stringify(row));
   }
   status(): MetricStatus {
@@ -715,6 +803,7 @@ export class MetricStore extends StoredObject {
             : size;
           data = JSON.stringify({ size, unit, week, estimated, overflow, inclusion: size / estimated });
         }
+        if (kind === 'features') data = weekly(data);
         return { table: kind === 'closed' ? 'features' : kind, data };
       });
       if (cursor === 0)

@@ -38,6 +38,12 @@ Set `start: true` only on explicit eligibility observations. Supply `source: 'un
 
 [metricTrends](../src/metrics.ts#MetricsService.metricTrends) reads observed signals as daily counts and value sums per unit and dimension, for up to 32 signals and 1,096 UTC days. Every admitted observation updates its hourly series and its day together, so trends outlive the 60-day hourly series. Experiment exposures are left out because experiments keep their own history. `since` is the first collected day: earlier days are unknown and a missing later day had no observation. A query over 50,000 rows fails instead of returning part of the answer. Trends are not part of the metric export.
 
+## Outcomes by source
+
+[metricOutcomes](../src/metrics.ts#MetricsService.metricOutcomes) counts how many sampled subjects of one unit reached each signal, grouped by their source and the UTC day they started. A subject counts once per signal, only within 28 days of starting, so every subject is followed equally long and a signal's count never exceeds the number of starts. Counts for the latest 28 days can still grow. Read the start signal in the same query as the denominator.
+
+The table holds counts without subject identifiers for 1,096 days. An evicted sample takes its counts back. When a week overflows its 512 samples, the counts describe the sample rather than everyone. Samples started before this table existed are not counted. A source names where a subject came from, so keep it coarse enough that it cannot single a person out. The host decides which rare sources to combine when it displays them. Closed and exported samples keep their source but only the week they started.
+
 ## Reading hours
 
 `metricHours(from, to)` reads up to 24 hours at once. Hourly records expire 60 days after their UTC day ends. Daily summaries expire 1,096 days after that day starts. Check these periods against the host retention policy.
